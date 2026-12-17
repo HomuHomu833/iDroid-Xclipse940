@@ -91,9 +91,10 @@ struct Knote {
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
-  uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
+  uint32_t p_pending;         // EVFILT_PROC, EVFILT_MEMORYSTATUS: NOTE_* bits not yet delivered
   int32_t p_status;           // its exit status
   uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals
+  uint32_t mem_seen;            // EVFILT_MEMORYSTATUS: the pressure level last seen
   bool busy;                  // being produced (g_lock may be dropped meanwhile)
   bool dying;                 // being dropped (g_lock may be dropped meanwhile)
   bool defer_delete;          // a delete was answered EINPROGRESS (the owner acknowledges)
@@ -891,6 +892,18 @@ void sig_check(int i) {
   activate(i);
 }
 
+// XNU (kern_memorystatus_notify.c) tells each process with a pressure note of a change of the
+// level it asked for; the pending level goes out as the note's fflags. Called with g_lock held.
+void mem_check(int i) {
+  Knote& k = g_knotes[i];
+  const uint32_t now = proc::memorystatus_pressure();
+  if (now == k.mem_seen) return;
+  k.mem_seen = now;
+  if (!(k.kev.fflags & now)) return;
+  k.p_pending = now;
+  activate(i);
+}
+
 pthread_t g_proc_thread;
 // Process-private and sticky: a fork inherits the parent's value but gets a different
 // guest pid. Exec keeps the pid and may still have children to look after.
@@ -918,6 +931,7 @@ void* proc_main(void*) {
         if (g_knotes[i].used) {
           if (g_knotes[i].kev.filter == EVFILT_PROC) proc_check(i);
           else if (g_knotes[i].kev.filter == EVFILT_SIGNAL) sig_check(i);
+          else if (g_knotes[i].kev.filter == EVFILT_MEMORYSTATUS) mem_check(i);
         }
     }
     shm::wait(w, seq, children ? 1000000000ll : -1);
@@ -1187,6 +1201,12 @@ int apply(int kq, const Kev& c) {
         }
         break;
       }
+      case EVFILT_MEMORYSTATUS:
+        // As XNU's attach (memorystatus_knote_register): the note hears of the next change of
+        // level, not of the level at the time.
+        k.mem_seen = proc::memorystatus_pressure();
+        watch_processes();
+        break;
       default:
         ILOG(kMissing, "kevent filter %d ident %llu: registered, never fires", c.filter,
              (unsigned long long)c.ident);
@@ -1444,6 +1464,14 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         out->flags |= EV_EOF | EV_ONESHOT;
         k.kev.flags |= EV_EOF | EV_ONESHOT;  // gone after this event (XNU)
       }
+      break;
+    }
+    case EVFILT_MEMORYSTATUS: {
+      uint32_t level = k.p_pending;
+      k.p_pending = 0;
+      k.active = false;
+      if (!level) return false;
+      out->fflags = level;
       break;
     }
     case EVFILT_WORKLOOP:

@@ -217,10 +217,7 @@ const Entry kEntries[] = {
     {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(hwcap(HWCAP_PACA)); }},
     {"hw.optional.amx_version", {0}, [] { return i32(0); }},
     {"vm.memory_pressure", {0}, [] { return i32(proc::memorystatus_level() < 25 ? 1 : 0); }},
-    {"kern.memorystatus_vm_pressure_level", {0}, [] {
-      int32_t lvl = proc::memorystatus_level();
-      return i32(lvl >= 25 ? 1 : lvl >= 12 ? 2 : 4);
-    }},
+    {"kern.memorystatus_vm_pressure_level", {0}, [] { return i32(proc::memorystatus_pressure()); }},
     {"vm.swapusage", {2, 5}, [] {
       struct SwapUsage { uint64_t total, avail, used; uint32_t page_size, encrypted; };
       static thread_local SwapUsage swap;

@@ -162,6 +162,7 @@ struct Table {
   int32_t next_pid;
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
+  std::atomic<uint32_t> mem_pressure;  // that level as XNU's pressure level (memorystatus_pressure)
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
@@ -406,6 +407,7 @@ void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->next_pid = pid + 1;
   g->mem_level = 80;  // until the first pressure look, as this level always answered
+  g->mem_pressure = 0x1;
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
   shared_slot("loopback", sizeof(shm::Lock));
@@ -929,6 +931,26 @@ void on_exit(int status) {
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
+uint32_t memorystatus_pressure() { return g ? g->mem_pressure.load() : 0x1; }
+
+namespace {
+
+// The pressure level for memorystatus level `lvl`, from `was`: warning below 25, critical below
+// 12, and each left only 5 above where it begins, so a level that wavers at a line does not tell
+// every process of each crossing.
+constexpr uint32_t pressure_of(int32_t lvl, uint32_t was) {
+  if (lvl < 12) return 0x4;
+  if (lvl < 17) return was == 0x4 ? 0x4 : 0x2;
+  if (lvl < 25) return 0x2;
+  if (lvl < 30) return was == 0x1 ? 0x1 : 0x2;
+  return 0x1;
+}
+static_assert(pressure_of(24, 0x1) == 0x2 && pressure_of(27, 0x2) == 0x2 && pressure_of(30, 0x2) == 0x1);
+static_assert(pressure_of(27, 0x1) == 0x1 && pressure_of(11, 0x1) == 0x4 && pressure_of(15, 0x4) == 0x4);
+static_assert(pressure_of(15, 0x2) == 0x2 && pressure_of(17, 0x4) == 0x2 && pressure_of(80, 0x4) == 0x1);
+
+}  // namespace
+
 bool host_mem_available_bytes(uint64_t* out) {
   if (!out) return false;
   long avail_kb = 0, free_kb = 0;
@@ -1110,6 +1132,13 @@ void shed_under_pressure() {
   }
   const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
   g->mem_level = static_cast<int32_t>(shed_tier0 && pct >= 20 ? 20 : pct);
+  const uint32_t pressure_was = g->mem_pressure.load();
+  const uint32_t pressure = pressure_of(g->mem_level.load(), pressure_was);
+  // Every process's watcher delivers the new level to its EVFILT_MEMORYSTATUS notes.
+  if (pressure != pressure_was) {
+    g->mem_pressure = pressure;
+    shm::wake_all(&g->events);
+  }
   if (!shed_tier0) return;
   const bool severe = pct < levels.severe_pct;
 
