@@ -226,7 +226,7 @@ build_shim() {
         -landroid -ldl -llog -static-libstdc++
     "$NDK_BIN/llvm-strip" -o "$D/libidroid_vulkan.so" "$A/libidroid_vulkan.so"
     # Rebuilding just the shim must keep the licenses of an existing Mesa build.
-    if [ ! -f "$D/libvulkan_freedreno.so" ] && [ ! -f "$D/libvulkan_panfrost.so" ]; then
+    if [ ! -f "$D/libvulkan_freedreno.so" ] && [ ! -f "$D/libvulkan_panfrost.so" ] && [ ! -f "$D/libvulkan_radeon.so" ]; then
         shim_notices > "$D/LICENSES.txt"
     fi
 }
@@ -252,6 +252,15 @@ build_driver() {
     else
         rm -f "$D/libvulkan_panfrost.so"
     fi
+    if [ -n "${RADV:-}" ]; then
+        if [ ! -s "${RADV_NOTICES:-}" ]; then
+            echo "RADV=$RADV needs RADV_NOTICES=FILE: its Mesa, and the copyright notices and terms of what is built into it" >&2
+            exit 1
+        fi
+        cp "$RADV" "$D/libvulkan_radeon.so"
+    else
+        rm -f "$D/libvulkan_radeon.so"
+    fi
     {
         if [ -n "${TURNIP:-}" ]; then
             echo "== Turnip (libvulkan_freedreno.so), built elsewhere"
@@ -264,6 +273,10 @@ build_driver() {
         if [ -n "${PANVK:-}" ]; then
             echo "== PanVK (libvulkan_panfrost.so), built elsewhere"
             cat "$PANVK_NOTICES"; echo
+        fi
+        if [ -n "${RADV:-}" ]; then
+            echo "== RADV (libvulkan_radeon.so), built elsewhere"
+            cat "$RADV_NOTICES"; echo
         fi
         shim_notices
     } > "$D/LICENSES.txt"

@@ -52,6 +52,8 @@ permissions:
 env:
   RVG_COMMITTED_METALLIBS: 1
   NDK_VERSION: 29.0.14206865
+  # RADV's PGO profile (radv-xclipse pgo/) is read by the clang of the NDK it was recorded with.
+  RADV_NDK_VERSION: 30.0.16248370
   XCODE_VERSION: "27.2"
 
 jobs:
@@ -204,7 +206,7 @@ jobs:
         id: driver
         with:
           path: build/gpu/driver
-          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
+          key: driver-${{ env.NDK_VERSION }}-${{ env.RADV_NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
 
       - name: GPU sources
         if: steps.gpu-dist.outputs.cache-hit != 'true'
@@ -288,15 +290,23 @@ jobs:
       - name: GPU host
         run: scripts/build-gpu.sh host
 
-      - name: Turnip and libadrenotools (gpu-host --driver)
+      - name: Turnip, RADV (Xclipse) and libadrenotools (gpu-host --driver)
         if: steps.driver.outputs.cache-hit != 'true'
         run: |
-          scripts/gpu-sources.sh libadrenotools mesa
+          scripts/gpu-sources.sh libadrenotools mesa radv-xclipse
           sudo apt-get update -q
           sudo apt-get install -y -q bison flex glslang-tools
           # Ubuntu's Meson is older than the one Mesa's meson.build asks for.
           python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
-          PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
+          export PATH="$HOME/.local/bin:$PATH"
+          # RADV for the Xclipse: its own build.sh (arm64, API 34) packs vulkan.radeon.so in a zip.
+          R=work/src/radv-xclipse
+          RN="$ANDROID_HOME/ndk/$RADV_NDK_VERSION"
+          [ -d "$RN" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$RADV_NDK_VERSION" >/dev/null
+          (cd "$R" && ./build.sh "$RN")
+          mkdir -p build
+          unzip -p "$R"/dist/radv-xclipse-*.zip vulkan.radeon.so > build/radv.so
+          RADV=$PWD/build/radv.so RADV_NOTICES=$PWD/$R/THIRD_PARTY_NOTICES.md scripts/build-gpu.sh driver
       - uses: actions/cache/save@v6
         if: github.event_name != 'pull_request' && steps.driver.outputs.cache-hit != 'true'
         with:

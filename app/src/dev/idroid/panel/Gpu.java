@@ -48,12 +48,13 @@ final class Gpu {
     }
 
     /**
-     * Mesa's Turnip (Adreno) and PanVK (ARM Mali Bifrost/Valhall over mali_kbase) and what loads
+     * Mesa's Turnip (Adreno), PanVK (ARM Mali Bifrost/Valhall over mali_kbase), RADV (Samsung Xclipse) and what loads
      * them (libidroid_vulkan.so + libadrenotools via gpu-host --driver), where the device's own
      * driver is below metal2vulkan's floor.
      */
     static final String TURNIP = "libvulkan_freedreno.so";
     static final String PANVK = "libvulkan_panfrost.so";
+    static final String RADV = "libvulkan_radeon.so";
     private static final String SHIM = "libidroid_vulkan.so";
     /** Beside the root: the driver the last host that took a device had ("system", "turnip", "panvk"). */
     static final String DRIVER = "gpu-driver";
@@ -61,7 +62,8 @@ final class Gpu {
     enum Driver {
         SYSTEM("system", "the device's driver"),
         TURNIP("turnip", "Turnip"),
-        PANVK("panvk", "PanVK");
+        PANVK("panvk", "PanVK"),
+        RADV("radv", "RADV");
         final String id, label;
         Driver(String id, String label) { this.id = id; this.label = label; }
     }
@@ -69,6 +71,7 @@ final class Gpu {
     enum DriverMode {
         AUTO(R.string.settings_gpu_driver_auto),
         TURNIP(R.string.settings_gpu_driver_turnip),
+        RADV(R.string.settings_gpu_driver_radv),
         SYSTEM(R.string.settings_gpu_driver_system);
 
         private static final String PREF = "gpu_driver_mode";
@@ -415,13 +418,13 @@ final class Gpu {
         if (drv == Driver.SYSTEM) return true;
         File libs = new File(c.getApplicationInfo().nativeLibraryDir);
         if (!new File(libs, SHIM).exists()) return false;
-        String lib = drv == Driver.PANVK ? PANVK : TURNIP;
+        String lib = drv == Driver.PANVK ? PANVK : drv == Driver.RADV ? RADV : TURNIP;
         return new File(libs, lib).exists();
     }
 
     /**
      * The drivers to try, in order: the device's own first, then bundled Mesa drivers
-     * (Turnip, PanVK); whichever last succeeded with this package and system (or Turnip
+     * (Turnip, PanVK, RADV); whichever last succeeded with this package and system (or Turnip
      * when macOS lost the system GPU early) goes first.
      */
     private static List<Driver> drivers(Context c, File home) {
@@ -429,10 +432,12 @@ final class Gpu {
         available.add(Driver.SYSTEM);
         if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
         if (hasDriver(c, Driver.PANVK)) available.add(Driver.PANVK);
+        if (hasDriver(c, Driver.RADV)) available.add(Driver.RADV);
         DriverMode pref = DriverMode.current(c);
-        if (pref == DriverMode.TURNIP && available.contains(Driver.TURNIP)) {
-            available.remove(Driver.TURNIP);
-            available.add(0, Driver.TURNIP);
+        Driver forced = pref == DriverMode.TURNIP ? Driver.TURNIP : pref == DriverMode.RADV ? Driver.RADV : null;
+        if (forced != null && available.contains(forced)) {
+            available.remove(forced);
+            available.add(0, forced);
             return available;
         }
         if (pref == DriverMode.SYSTEM) {
@@ -492,6 +497,8 @@ final class Gpu {
                     "--env", "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1",
                     "--env", "MESA_VK_ENABLE_SUBMIT_THREAD=1",
                     "--driver", libs);
+        } else if (drv == Driver.RADV) {
+            Collections.addAll(o, "--env", "IDROID_VULKAN_DRIVER_NAME=" + RADV, "--driver", libs);
         } else {
             Collections.addAll(o, "--env", "IDROID_VULKAN_DRIVER_NAME=" + TURNIP);
             for (String env : TurnipMode.current(c).env) Collections.addAll(o, "--env", env);
