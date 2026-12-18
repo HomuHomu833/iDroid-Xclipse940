@@ -1,0 +1,22 @@
+all, length asked: 0 errno 0
+all, length is whole kinfo_procs: 1
+kinfo_proc size: 648
+all: errno 0
+all, more than three: 1
+all, lists the caller: 1
+caller, p_comm: proclist
+caller, e_ppid is its parent: 1
+caller, e_pgid: 1
+caller, uid: 1
+caller, ruid: 1
+caller, p_stat: 2
+all, lists the parent: 1
+all, lists the child: 1
+child, e_ppid is the caller: 1
+all, lists launchd: 1
+uid: errno 0 lists the caller 1 all of the uid 1
+ruid: errno 0 lists the caller 1 all of the ruid 1
+pgrp: errno 0 lists the caller 1 the child 1
+uid nobody has: errno 0 count 0
+all into one: -1 errno 12 length 0
+end: reached
