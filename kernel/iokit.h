@@ -4,6 +4,7 @@
 // /System/Library/Caches/idroid/registry.bin, built by tools/fwprep/registry.go), matching,
 // properties in binary and XML form, iterators and user-client connections.
 #pragma once
+#include <string>
 #include "mig.h"
 
 namespace idroid::iokit {
@@ -29,6 +30,7 @@ extern bool g_adaptive_phase;
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.
 bool serve(mig::Kobj kind, const mig::Request& rq, mig::ReplySpec& out);
+bool is_kext_load_history_request(const std::string& request);
 
 // devfs: is `name` ("disk0s1", or "rdisk0s1" for the raw device) the node of a disk in
 // the registry (an IOMedia with that BSD name)? Gives its device number.

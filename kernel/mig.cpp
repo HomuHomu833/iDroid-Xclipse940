@@ -126,6 +126,25 @@ class Reply {
     return finish();
   }
 
+  uint32_t kext_history(const char* response, uint32_t len) {
+    header(true);
+    const uint32_t count = 2;
+    put(&count, 4);
+    uint8_t descriptor[16] = {};
+    const uint64_t address = reinterpret_cast<uint64_t>(response);
+    memcpy(descriptor, &address, 8);
+    descriptor[11] = 1;  // MACH_MSG_OOL_DESCRIPTOR
+    memcpy(descriptor + 12, &len, 4);
+    put(descriptor, sizeof descriptor);
+    memset(descriptor, 0, sizeof descriptor);
+    descriptor[11] = 1;  // Empty log output.
+    put(descriptor, sizeof descriptor);
+    put_ndr();
+    const uint32_t payload[] = {len, 0, KERN_SUCCESS};
+    put(payload, sizeof payload);
+    return finish();
+  }
+
   // Complex reply with port descriptors, then payload.
   uint32_t ports(const uint32_t* names, const uint32_t* dispositions, uint32_t n,
                  const void* data = nullptr, uint32_t len = 0) {
@@ -755,6 +774,40 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_host_page_size: {
       uint64_t ps = 16384;
       n = r.simple(KERN_SUCCESS, &ps, 8);
+      return 0;
+    }
+    case gen::MIG_kext_request: {
+      // XNU host_priv.defs: one OOL request, then NDR, log flags and request byte count.
+      // iDroid has no guest kernel extensions, so the read-only history is empty.
+      if (!identity::mac() || (kind != Kobj::kHost && kind != Kobj::kHostPriv)) {
+        n = r.simple(MIG_BAD_ID);
+        return 0;
+      }
+      if (!(rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 60 || rq.data_size != 8) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      uint32_t count = 0, len = 0;
+      uint64_t address = 0;
+      memcpy(&count, rq.body, 4);
+      memcpy(&address, rq.body + 4, 8);
+      memcpy(&len, rq.body + 16, 4);
+      if (count != 1 || rq.body[15] != 1 || len != arg<uint32_t>(rq, 4) || !len || len > 4096) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      std::string request(len, '\0');
+      if (!trap::copy_in(request.data(), address, len)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      if (request.back() == '\0') request.pop_back();
+      if (!iokit::is_kext_load_history_request(request)) {
+        n = r.simple(KERN_NOT_SUPPORTED);
+        return 0;
+      }
+      static constexpr char empty_history[] = "<set></set>";
+      n = r.kext_history(empty_history, sizeof empty_history);
       return 0;
     }
     case gen::MIG_host_get_clock_service: {

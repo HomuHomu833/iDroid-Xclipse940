@@ -2862,6 +2862,14 @@ extern std::mutex g_hid_lock;  // (input, below)
 }  // namespace
 
 uint64_t g_cursor_hash = 0;
+
+bool is_kext_load_history_request(const std::string& request) {
+  // Predicate names are the interface defined in XNU's libkern/kext_request_keys.h.
+  Value message;
+  if (!parse_matching(request, &message) || message.t != Value::kDict) return false;
+  const Value* predicate = message.get("Kext Request Predicate");
+  return predicate && predicate->t == Value::kString && predicate->s == "Get All Load Requests";
+}
 uint32_t g_cursor_hash_w = 0;
 uint32_t g_cursor_hash_h = 0;
 
