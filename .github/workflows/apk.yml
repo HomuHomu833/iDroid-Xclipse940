@@ -152,6 +152,15 @@ jobs:
         with:
           fetch-depth: 0   # all of the history and its tags: the app's version (scripts/build-apk.sh)
 
+      - name: Version of this fork's build
+        # The upstream release it follows, then this fork's own commit: 0.10-4db481c. A fork has
+        # none of tiann/iDroid's v* tags, so they are fetched for the number.
+        if: github.repository != 'tiann/iDroid'
+        run: |
+          git fetch --no-tags https://github.com/tiann/iDroid 'refs/tags/v*:refs/tags/v*'
+          base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' | sed 's/^v//')
+          echo "VERSION_NAME=$base-$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
       - name: Toolchains
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
