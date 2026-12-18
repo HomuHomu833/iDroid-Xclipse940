@@ -134,6 +134,7 @@ struct DyldInfo {
 // runningboardd sets its bands ten apart (measured on iOS 27.2.1: widgets and posters 0 and 40,
 // Settings and its keyboard in use 90), where older XNU headers number them 0 to 19.
 constexpr int32_t kJetsamForegroundSupport = 90;
+constexpr int32_t kJetsamBackground = 40;  // background apps and their extensions (measured)
 
 struct Proc {
   DyldInfo dyld;
@@ -1328,10 +1329,31 @@ static_assert(pressure_of(15, 0x2) == 0x2 && pressure_of(17, 0x4) == 0x2 && pres
 
 bool set_jetsam_priority(int32_t pid, int32_t priority) {
   if (!g) return false;
-  shm::Hold h(g->lock);
-  Proc* p = pid > 0 ? by_pid(pid) : &self();
-  if (!p || p->exited) return false;
-  p->jetsam_priority = priority;
+  int32_t host;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = pid > 0 ? by_pid(pid) : &self();
+    if (!p || p->exited) return false;
+    p->jetsam_priority = priority;
+    host = p->host_pid;
+  }
+  // Android's low-memory killer orders processes by oom_score_adj, and every guest process starts
+  // with the app's foreground 0, so Android could not tell the app in use from an idle widget.
+  // Each takes Android's score for its band: what serves the visible app 0, background 700,
+  // idle 900. The score is lowered only to the 0 inherited at fork, which needs no privilege.
+  if (host > 0) {
+    const int adj = priority >= kJetsamForegroundSupport ? 0 : priority >= kJetsamBackground ? 700 : 900;
+    char file[40], v[8];
+    snprintf(file, sizeof file, "/proc/%d/oom_score_adj", host);
+    const int len = snprintf(v, sizeof v, "%d", adj);
+    const int fd = open(file, O_WRONLY | O_CLOEXEC);
+    const bool ok = fd >= 0 && write(fd, v, len) == len;
+    const int err = errno;
+    if (fd >= 0) close(fd);
+    static std::atomic<bool> told{false};
+    if (!ok && !told.exchange(true))
+      logf("ikernel: Android's oom_score_adj of host %d: %s (not told again)", host, strerror(err));
+  }
   return true;
 }
 
