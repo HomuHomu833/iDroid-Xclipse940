@@ -384,10 +384,9 @@ bool jb_rootless_path(const char* p) {
   return strncmp(rel, "/private/var/jb", 15) == 0 && (rel[15] == 0 || rel[15] == '/');
 }
 
-// Android SELinux denies file:link on app_data_file (EACCES), which breaks dpkg's status-old and
-// .dpkg-tmp backup hard links under /private/var/jb. Materialize an atomic sibling copy with
-// preserved guest owner/mode and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
-int copy_jb_link(const char* src, const char* dst) {
+// Android SELinux denies file:link on app_data_file. Publish a sibling copy atomically
+// so extraction and backup tools can read the result without losing EEXIST semantics.
+int copy_denied_link(const char* src, const char* dst) {
   struct stat dst_st;
   if (lstat(dst, &dst_st) == 0) return EEXIST;
   struct stat st;
@@ -478,7 +477,21 @@ int link_fallback(const char* src, const char* dst, int error) {
     return error;
   }
   if (jb_rootless_path(src) && jb_rootless_path(dst)) {
-    return copy_jb_link(src, dst);
+    return copy_denied_link(src, dst);
+  }
+  // shortcut: XIP archive entries receive independent copies until guest hard links are available.
+  if (darwin::g_macos_ssv) {
+    constexpr std::string_view staging =
+        "/Library/Group Containers/group.com.apple.xip.PKSignedContainer/PKSignedContainer-UnarchiveOperations/";
+    const std::string_view source = std::string_view(src).substr(g_root_len);
+    const size_t start = source.find(staging);
+    if (start != source.npos && source.starts_with("/Users/") &&
+        start == source.find('/', sizeof("/Users/") - 1)) {
+      const size_t operation_end = source.find('/', start + staging.size());
+      if (operation_end != source.npos && std::string_view(dst).starts_with(
+              std::string_view(src, g_root_len + operation_end + 1)))
+        return copy_denied_link(src, dst);
+    }
   }
   return error;
 }
