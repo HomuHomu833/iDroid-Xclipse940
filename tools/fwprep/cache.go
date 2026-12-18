@@ -804,6 +804,10 @@ var macCodePatches = []codePatch{
 	// Metal path. IconServices then caches just the coloured enclosure.
 	// Choose the scale before CoreUI computes both the transform and the bounds.
 	{addr: macNativeGlyphAddr, sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0", words: []uint32{0x5280001A}},
+
+	// Finder's DesktopServicesPriv caller handles a missing result, but its helper
+	// dereferences a nil asTNode result first. Return nil directly for that input.
+	{addr: 0x1C2C1E344, expect: []uint32{0xD503237F}, words: []uint32{0xB4000760}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
@@ -1510,7 +1514,8 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 
 // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
 // mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
-const macCachePatchVersion = "mac-5\n"
+// mac-6: handle a missing Finder node before DesktopServicesPriv dereferences it.
+const macCachePatchVersion = "mac-6\n"
 
 // The index still points at the old, empty symbols after upgrading CoreUI.
 // Drop only the generated indexes before login. IconServices reuses the shared
@@ -1562,9 +1567,8 @@ func refreshMacCachePatches(root string) error {
 	if err := patchCache(dir); err != nil {
 		return err
 	}
-	// mac-4 already has the data repairs. The icon-only upgrade need not
-	// rewrite preferences or rebuild the launchd directories a second time.
-	if string(previous) != "mac-4\n" {
+	// mac-4 and mac-5 already have the data repairs.
+	if string(previous) != "mac-4\n" && string(previous) != "mac-5\n" {
 		if err := repairMacOSData(root); err != nil {
 			return err
 		}
