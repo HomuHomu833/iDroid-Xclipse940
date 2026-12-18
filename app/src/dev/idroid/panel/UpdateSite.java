@@ -11,7 +11,7 @@ import java.net.URISyntaxException;
  * on a JVM.
  */
 final class UpdateSite {
-    static final String REPO = "HomuHomu833/iDroid-Xclipse940";
+    static final String REPO = "HomuHomu833/iDroid-experiment";
     static final String BETA_TAG = "beta";  // the pre-release apk.yml keeps at the latest beta build
     private static final String SITE = "https://github.com/" + REPO;
 
