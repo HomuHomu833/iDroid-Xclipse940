@@ -356,7 +356,17 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         case 3:   // GET_SNAPSHOT
           *out = Sys::ok(0);
           return true;
-        case 2:   // SET_PRIORITY_PROPERTIES
+        case 2: {  // SET_PRIORITY_PROPERTIES: memorystatus_priority_properties {int32 priority; uint64 user_data}
+          int32_t priority = 0;
+          if (static_cast<uint64_t>(a[4]) < sizeof priority || !copy_in(&priority, a[3], sizeof priority)) {
+            *out = Sys::fail(d::EINVAL_);
+            return true;
+          }
+          const int32_t pid = static_cast<int32_t>(a[1]);
+          ILOG(kTrap, "  memorystatus_control set priority %d pid %d", priority, pid);
+          *out = proc::set_jetsam_priority(pid, priority) ? Sys::ok(0) : Sys::fail(d::ESRCH_);
+          return true;
+        }
         default:
           ILOG(kTrap, "  memorystatus_control cmd %u pid %d", cmd, static_cast<int>(a[1]));
           *out = Sys::ok(0);

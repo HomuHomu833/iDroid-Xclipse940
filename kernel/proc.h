@@ -156,6 +156,9 @@ inline int32_t memorystatus_level() { return memory_pressure().level; }
 // NOTE_MEMORYSTATUS_PRESSURE_NORMAL 0x1, _WARN 0x2, _CRITICAL 0x4.
 uint32_t memorystatus_pressure();
 bool host_mem_available_bytes(uint64_t* out);
+// memorystatus_control(SET_PRIORITY_PROPERTIES): the jetsam priority runningboardd gives `pid`
+// (0, or below 0, for the caller). False where there is no such process.
+bool set_jetsam_priority(int32_t pid, int32_t priority);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);
 // True for restartable background widget/poster/wallpaper .appex extensions that may be

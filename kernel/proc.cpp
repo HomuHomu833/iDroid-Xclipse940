@@ -130,6 +130,10 @@ struct DyldInfo {
   bool finalized;
 };
 
+// JETSAM_PRIORITY_FOREGROUND_SUPPORT (XNU's sys/kern_memorystatus.h): the band of what serves the
+// visible app.
+constexpr int32_t kJetsamForegroundSupport = 9;
+
 struct Proc {
   DyldInfo dyld;
   bool used;
@@ -171,6 +175,7 @@ struct Proc {
   uint8_t tweak_daemon;           // 1 + its entry in Table::tweak_daemons, where it was applied as to a
                                   // daemon a tweak names (by the name it was started under)
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
+  int32_t jetsam_priority;        // memorystatus priority runningboardd set (0, JETSAM_PRIORITY_IDLE, until then)
   bool sigchld_posted;            // SIGCHLD for this child has been posted (once per child)
   uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
   bool sig_watched;               // it has an EVFILT_SIGNAL watch (posts then wake it)
@@ -1320,6 +1325,15 @@ static_assert(pressure_of(15, 0x2) == 0x2 && pressure_of(17, 0x4) == 0x2 && pres
 
 }  // namespace
 
+bool set_jetsam_priority(int32_t pid, int32_t priority) {
+  if (!g) return false;
+  shm::Hold h(g->lock);
+  Proc* p = pid > 0 ? by_pid(pid) : &self();
+  if (!p || p->exited) return false;
+  p->jetsam_priority = priority;
+  return true;
+}
+
 bool host_mem_available_bytes(uint64_t* out) {
   if (!out) return false;
   long avail_kb = 0, free_kb = 0;
@@ -1534,6 +1548,10 @@ void shed_under_pressure() {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
+      // XNU's jetsam takes the lowest bands first and reaches what serves the visible app
+      // (JETSAM_PRIORITY_FOREGROUND_SUPPORT, 9, and above) last: a Settings pane in use, a share
+      // sheet, the app's own keyboard. Shedding here never goes that far.
+      if (p.jetsam_priority >= kJetsamForegroundSupport) continue;
       const int tier = shed_tier(p.path, pct, levels);
       if (tier < 0) continue;
       victims[n].pid = p.pid;
