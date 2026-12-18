@@ -1188,6 +1188,20 @@ void size_disk() {
   }
 }
 
+void configure_mac_volume_group() {
+  if (!identity::mac()) return;
+  for (auto& n : g_nodes) {
+    if (n.cls != "AppleAPFSVolume" || n.props.get("VolGroupUUID")) continue;
+    const Value* bsd = n.props.get("BSD Name");
+    if (!bsd || (bsd->s != "disk0s1s1" && bsd->s != "disk0s1s2")) continue;
+    // PackageKit uses this shared identity to select a package's volume group destination.
+    Value group;
+    group.t = Value::kString;
+    group.s = "DAC00000-0000-4000-8000-0000000000D0";
+    set_prop(n.props, "VolGroupUUID", std::move(group));
+  }
+}
+
 // The service graph is built independently in each guest process. Reserve identical
 // node IDs even when a device connects after boot. Only attached devices match.
 template <typename Slot, size_t N>
@@ -1376,6 +1390,7 @@ void load() {
   sync_display_timing();
   configure_platform();
   size_disk();
+  configure_mac_volume_group();
   add_virtual_services();
   // The iOS passcode model has no macOS prelogin context for SecurityAgent.
   if (!identity::mac()) add_credential_manager();
