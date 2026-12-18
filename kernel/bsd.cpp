@@ -37,6 +37,7 @@
 #include <ctime>
 #include <new>
 #include <utility>
+#include <unordered_set>
 #include <vector>
 
 #include "avc.h"
@@ -380,6 +381,8 @@ Sys open_microphone(int dflags, bool demand) {
 // Guard private reply sockets and video fences across guest fork, close, dup and exec.
 Lock g_open_lock;
 std::vector<int> g_pending_opens;
+std::unordered_set<ino_t> g_guest_pipes;
+dev_t g_guest_pipe_dev;
 bool g_execing;
 unsigned g_opening;
 
@@ -2520,6 +2523,42 @@ int close_guest_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(fd));
   return change_fd(fd, [&] { return close(fd); });
+}
+
+int guest_pipe(int fds[2], int flags) {
+  Hold hold(g_open_lock);
+  if (pipe2(fds, flags) < 0) return -1;
+  struct stat st;
+  if (fstat(fds[0], &st) == 0) {
+    g_guest_pipe_dev = st.st_dev;
+    g_guest_pipes.insert(st.st_ino);
+  }
+  return 0;
+}
+
+void close_exec_pipes() {
+  // Identify pipes by inode so dup aliases follow their own FD_CLOEXEC flag.
+  // shortcut: track guest-created pipes here until guest and host fd tables are separate.
+  if (g_guest_pipes.empty()) return;
+  DIR* dir = opendir("/proc/self/fd");
+  if (!dir) return;
+  std::unordered_set<ino_t> inherited;
+  while (dirent* entry = readdir(dir)) {
+    if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
+    const int fd = atoi(entry->d_name);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_dev != g_guest_pipe_dev ||
+        !S_ISFIFO(st.st_mode) || !g_guest_pipes.contains(st.st_ino)) continue;
+    const int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0 && (flags & FD_CLOEXEC)) {
+      kevent::fd_gone(fd);
+      close_guest_slot(fd);
+    } else {
+      inherited.insert(st.st_ino);
+    }
+  }
+  closedir(dir);
+  g_guest_pipes.swap(inherited);
 }
 
 int replace_guest_slot(int from, int to, int flags) {

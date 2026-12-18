@@ -91,6 +91,8 @@ void open_after_fork(bool child);
 // Serialize close and replacement against file range operations.
 void reset_fd_slots_after_fork();
 int close_guest_slot(int fd);
+int guest_pipe(int fds[2], int flags);
+void close_exec_pipes();
 int replace_guest_slot(int from, int to, int flags);
 
 // Shared (fsid, inode) -> guest path cache in shm (bsd_fs.cpp), used by fsgetpath /
