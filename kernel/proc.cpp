@@ -130,9 +130,10 @@ struct DyldInfo {
   bool finalized;
 };
 
-// JETSAM_PRIORITY_FOREGROUND_SUPPORT (XNU's sys/kern_memorystatus.h): the band of what serves the
-// visible app.
-constexpr int32_t kJetsamForegroundSupport = 9;
+// JETSAM_PRIORITY_FOREGROUND_SUPPORT: the band of what serves the visible app. This firmware's
+// runningboardd sets its bands ten apart (measured on iOS 27.2.1: widgets and posters 0 and 40,
+// Settings and its keyboard in use 90), where older XNU headers number them 0 to 19.
+constexpr int32_t kJetsamForegroundSupport = 90;
 
 struct Proc {
   DyldInfo dyld;
@@ -1549,7 +1550,7 @@ void shed_under_pressure() {
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       // XNU's jetsam takes the lowest bands first and reaches what serves the visible app
-      // (JETSAM_PRIORITY_FOREGROUND_SUPPORT, 9, and above) last: a Settings pane in use, a share
+      // (JETSAM_PRIORITY_FOREGROUND_SUPPORT, 90, and above) last: a Settings pane in use, a share
       // sheet, the app's own keyboard. Shedding here never goes that far.
       if (p.jetsam_priority >= kJetsamForegroundSupport) continue;
       const int tier = shed_tier(p.path, pct, levels);
