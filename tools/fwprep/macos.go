@@ -2206,12 +2206,37 @@ func ensureMacDisplayOverride(root string) error {
 	return os.Chmod(dst, 0o644)
 }
 
+const macCoreTypesData = "System/Library/CoreServices/CoreTypes.bundle/Contents/Library"
+
+// Apple's firmlink table puts these bundles on Data even through the visible System path.
+func seedMacCoreTypesData(root string) error {
+	src := filepath.Join(root, "System/Library/Templates/Data", macCoreTypesData)
+	if _, err := os.Stat(src); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := copyTreeIfMissing(src, filepath.Join(root, macCoreTypesData)); err != nil {
+		return err
+	}
+	dst := filepath.Join(root, "System/Volumes/Data", macCoreTypesData)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(dst); os.IsNotExist(err) {
+		return os.Symlink("/"+macCoreTypesData, dst)
+	} else {
+		return err
+	}
+}
+
 // sealMacSystemFiles strips write bits from regular files on the sealed System volume
 // (/System outside /System/Volumes/Data, /usr, /bin, /sbin) so the host OS itself enforces
 // read-only backing files alongside ikernel's EROFS checks (directories keep 0755 so the
 // app can cleanly reinstall or uninstall).
 func sealMacSystemFiles(root string) error {
 	dataPrefix := filepath.Join(root, "System/Volumes/Data")
+	coreTypesData := filepath.Join(root, macCoreTypesData)
 	for _, top := range []string{"System", "usr", "bin", "sbin"} {
 		base := filepath.Join(root, top)
 		if _, err := os.Lstat(base); err != nil {
@@ -2221,7 +2246,7 @@ func sealMacSystemFiles(root string) error {
 			if err != nil {
 				return nil
 			}
-			if p == dataPrefix {
+			if p == dataPrefix || p == coreTypesData {
 				return filepath.SkipDir
 			}
 			if d.Type().IsRegular() {
@@ -2274,6 +2299,10 @@ func prepareMacOSData(root string) error {
 	// directories and files so non-root macOS daemons and user "darwin" can traverse them.
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
+
+	if err := seedMacCoreTypesData(root); err != nil {
+		return err
+	}
 
 	// 1. Seed Data volume templates (/Applications, /private, /Library, /Users) from SSV.
 	tmpl := filepath.Join(root, "System/Library/Templates/Data")

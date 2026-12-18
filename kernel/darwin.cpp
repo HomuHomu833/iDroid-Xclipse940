@@ -386,7 +386,8 @@ bool is_macos_sealed_guest_path(const char* guest_path) {
     return strncmp(guest_path, s, len) == 0 && (guest_path[len] == 0 || guest_path[len] == '/');
   };
   return (pfx("/System", 7) && !pfx("/System/Volumes/Data", 20) &&
-          !pfx("/System/Volumes/Hardware", 24)) ||
+          !pfx("/System/Volumes/Hardware", 24) &&
+          !pfx(kMacCoreTypesData, sizeof(kMacCoreTypesData) - 1)) ||
          pfx("/usr", 4) || pfx("/bin", 4) || pfx("/sbin", 5);
 }
 

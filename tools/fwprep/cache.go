@@ -1515,7 +1515,8 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
 // mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
 // mac-6: handle a missing Finder node before DesktopServicesPriv dereferences it.
-const macCachePatchVersion = "mac-6\n"
+// mac-7: seed the CoreTypes Data firmlink on existing installations.
+const macCachePatchVersion = "mac-7\n"
 
 // The index still points at the old, empty symbols after upgrading CoreUI.
 // Drop only the generated indexes before login. IconServices reuses the shared
@@ -1567,8 +1568,11 @@ func refreshMacCachePatches(root string) error {
 	if err := patchCache(dir); err != nil {
 		return err
 	}
-	// mac-4 and mac-5 already have the data repairs.
-	if string(previous) != "mac-4\n" && string(previous) != "mac-5\n" {
+	if err := seedMacCoreTypesData(root); err != nil {
+		return err
+	}
+	// mac-4 through mac-6 already have the data repairs.
+	if string(previous) != "mac-4\n" && string(previous) != "mac-5\n" && string(previous) != "mac-6\n" {
 		if err := repairMacOSData(root); err != nil {
 			return err
 		}

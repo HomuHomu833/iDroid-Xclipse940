@@ -2104,9 +2104,9 @@ const char* mount_point(int32_t fsid) {
 
 const char* firmlink_mount(const char* guest) {
   // tools/fwprep/macos.go represents these firmlinks with links pointing
-  // from Data to the visible names. Match only a complete first component.
+  // from Data to the visible names. Match only complete path components.
   if (!d::g_macos_ssv || !guest || guest[0] != '/') return nullptr;
-  for (const char* root : {"/Users", "/private", "/Applications", "/Library", "/opt"}) {
+  for (const char* root : {"/Users", "/private", "/Applications", "/Library", "/opt", d::kMacCoreTypesData}) {
     if (guest[1] != root[1]) continue;
     size_t len = strlen(root);
     if (!strncmp(guest, root, len) && (!guest[len] || guest[len] == '/')) return kMacData.on;

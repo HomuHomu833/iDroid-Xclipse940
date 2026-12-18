@@ -140,6 +140,7 @@ bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, 
 void lower_guest_crtime(const char* host_path, int fd, const struct ::timespec& old_ctime, bool follow = true);
 // True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.
 extern bool g_macos_ssv;
+inline constexpr char kMacCoreTypesData[] = "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library";
 // True when a guest path, host path, or open fd targets the read-only sealed macOS System
 // volume (/System outside its writable Data and Hardware mounts, /usr, /bin, /sbin).
 bool is_macos_sealed_guest_path(const char* guest_path);
