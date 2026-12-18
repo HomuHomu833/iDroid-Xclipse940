@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <vector>
 
 #include "bluetooth.h"
 #include "commpage.h"
@@ -517,11 +518,11 @@ namespace {
 // A pid not in the table reads as no process: length 0.
 constexpr size_t kKinfoProcSize = 648;
 // One process's struct kinfo_proc into b (kKinfoProcSize bytes, zeroed by the caller).
-void fill_kinfo_proc(int32_t pid, const proc::Info& info, uint8_t* b) {
+void fill_kinfo_proc(const proc::Info& info, uint8_t* b) {
   auto put = [&](size_t off, uint32_t v) { memcpy(b + off, &v, 4); };
   put(32, 0x4);                   // p_flag: P_LP64
   b[36] = info.exited ? 5 : 2;    // p_stat: SZOMB until its parent reaps it, else SRUN
-  put(40, static_cast<uint32_t>(pid));
+  put(40, static_cast<uint32_t>(info.pid));
   memcpy(b + 243, info.comm, sizeof info.comm);  // p_comm
   const proc::Cred& cr = info.cred;
   put(392, cr.ruid);  // e_pcred
@@ -533,7 +534,7 @@ void fill_kinfo_proc(int32_t pid, const proc::Info& info, uint8_t* b) {
   memcpy(b + 424, &group_count, sizeof group_count);  // e_ucred.cr_ngroups
   put(428, cr.egid);  // e_ucred.cr_groups[0]
   put(560, static_cast<uint32_t>(info.ppid));  // e_ppid
-  put(564, proc::pgid_of(pid));               // e_pgid
+  put(564, static_cast<uint32_t>(info.pgid));  // e_pgid
 }
 
 Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
@@ -550,7 +551,7 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
       return Sys::fail(d::ENOMEM_);
     }
     uint8_t b[kSize] = {};
-    fill_kinfo_proc(pid, info, b);
+    fill_kinfo_proc(info, b);
     if (!copy_out(oldp, b, kSize)) return Sys::fail(d::EFAULT_);
   }
   if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
@@ -592,22 +593,31 @@ Sys oid_meta(int which, const int* oid, unsigned n, uint64_t oldp, uint64_t oldl
 }
 
 // KERN_PROC_ALL, _PGRP, _UID and _RUID: a kinfo_proc for each process that matches, as
-// XNU's sysctl_prochandle gives them (ps, pgrep, killall, top read the list so). Without a
-// buffer the length asked is the list's with room for five more processes (KERN_PROCSLOP);
-// a buffer too small for all of them is ENOMEM with a length of 0, as XNU answers. The session and
-// terminal selections match none here (ikernel keeps neither of a process).
+// XNU's sysctl_prochandle gives them (ps, pgrep, killall, top read the list so), unreaped
+// ones included (SZOMB). Without a buffer the length asked is the list's with room for five
+// more processes (KERN_PROCSLOP); a buffer too small for all of them is ENOMEM with a
+// length of 0, as XNU answers. The session and terminal selections match none here
+// (ikernel keeps neither of a process). A non-root iOS process sees itself alone, as
+// proc_listpids keeps it (bsd_proc.cpp, tests/guest/fork.c).
 Sys kern_proc_list(int op, uint32_t arg, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return Sys::fail(d::EFAULT_);
-  int type = 0;  // proc::filter_pids' selection (proc_listpids' types)
+  int type = 0;  // proc::procs_matching's selection
   switch (op) {
-    case 0: type = 1; break;  // KERN_PROC_ALL: PROC_ALL_PIDS
-    case 2: type = 2; break;  // KERN_PROC_PGRP: PROC_PGRP_ONLY
-    case 5: type = 4; break;  // KERN_PROC_UID: PROC_UID_ONLY
-    case 6: type = 5; break;  // KERN_PROC_RUID: PROC_RUID_ONLY
+    case 0: type = 1; break;  // KERN_PROC_ALL
+    case 2: type = 2; break;  // KERN_PROC_PGRP
+    case 5: type = 4; break;  // KERN_PROC_UID
+    case 6: type = 5; break;  // KERN_PROC_RUID
     default: break;           // KERN_PROC_SESSION, KERN_PROC_TTY, ...: none
   }
-  int32_t pids[proc::kMaxProcs];
-  const int count = type ? proc::filter_pids(type, arg, pids) : 0;
+  std::vector<proc::Info> procs(type ? proc::kMaxProcs : 0);
+  int count = type ? proc::procs_matching(type, arg, procs.data(), proc::kMaxProcs) : 0;
+  if (identity::ios() && proc::cred().euid != 0) {
+    const int32_t self = proc::self_pid();
+    int kept = 0;
+    for (int i = 0; i < count; i++)
+      if (procs[i].pid == self) procs[kept++] = procs[i];
+    count = kept;
+  }
   if (!oldp) {
     const uint64_t needed = static_cast<uint64_t>(count + 5) * kKinfoProcSize;
     if (!copy_out(oldlenp, &needed, sizeof needed)) return Sys::fail(d::EFAULT_);
@@ -618,11 +628,9 @@ Sys kern_proc_list(int op, uint32_t arg, uint64_t oldp, uint64_t oldlenp) {
   uint64_t done = 0;
   bool short_of_room = false;
   for (int i = 0; i < count; i++) {
-    proc::Info info;
-    if (!proc::info_of_pid(pids[i], &info)) continue;  // gone since the snapshot
     if (cap - done < kKinfoProcSize) { short_of_room = true; break; }
     uint8_t b[kKinfoProcSize] = {};
-    fill_kinfo_proc(pids[i], info, b);
+    fill_kinfo_proc(procs[i], b);
     if (!copy_out(oldp + done, b, kKinfoProcSize)) return Sys::fail(d::EFAULT_);
     done += kKinfoProcSize;
   }
