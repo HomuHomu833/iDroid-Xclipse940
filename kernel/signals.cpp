@@ -225,8 +225,11 @@ int32_t load(const int32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
   __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
   futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
   // The main thread: a host leader that exits turns the process into a zombie in /proc.
-  if (gettid() == getpid())
+  if (gettid() == getpid()) {
+    dump_signal_mask(SIG_BLOCK);
+    live_remove(th);
     for (;;) pause();
+  }
   thread_retire();
   pthread_exit(nullptr);
 }
@@ -575,7 +578,7 @@ inline void call_enter(ThreadHost* th, ucontext_t* uc) {
 
 inline void call_leave(ThreadHost* th, ucontext_t* uc) {
   int32_t was = __atomic_exchange_n(&th->call_state, 0, __ATOMIC_SEQ_CST);
-  if (__builtin_expect(was == 2 || load(&th->suspend_count) > 0, 0)) park(th, uc);
+  if (__builtin_expect(was == 2 || load(&th->suspend_count) > 0 || load(&th->terminating), 0)) park(th, uc);
   th->in_call = nullptr;
   // Fast path after the SEQ_CST exchange above: skip atomic RMWs and signal delivery when
   // no pending signal, autoreap state, or syscall restart/sigsuspend restore is active.
@@ -679,6 +682,28 @@ int thread_terminate_port(uint32_t port) {
 }
 
 bool thread_ending() { return g_tls_th && __atomic_load_n(&g_tls_th->terminating, __ATOMIC_ACQUIRE) != 0; }
+
+void end_other_guest_threads() {
+  for (int tries = 0; tries < 1000; ++tries) {
+    bool pending = false;
+    {
+      RetiredHold h;
+      for (auto& slot : g_live) {
+        ThreadHost* th = slot.load(std::memory_order_acquire);
+        if (!th || th == g_tls_th) continue;
+        pending = true;
+        int32_t none = 0;
+        __atomic_compare_exchange_n(&th->terminating, &none, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+        syscall(SYS_tgkill, getpid(), th->host_tid, kTerminateSignal);
+      }
+    }
+    if (!pending) return;
+    struct timespec ts = {0, 2 * 1000 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+  fatal("exec: old guest threads did not exit");
+}
 
 int thread_resume_port(uint32_t port) {
   ThreadHost* th = live_find(port);
@@ -964,7 +989,6 @@ void thread_retire() {
   if (!th) return;
   g_tls_th = nullptr;
   dump_signal_mask(SIG_BLOCK);
-  live_remove(th);
   RetiredHold h;
   if (g_nretired == kMaxRetired) {
     // Full: give back the ones whose threads are gone.
@@ -978,6 +1002,7 @@ void thread_retire() {
     }
   }
   if (g_nretired < kMaxRetired) g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), static_cast<int32_t>(gettid())};
+  live_remove(th);
 }
 
 void threads_retired_reset() {

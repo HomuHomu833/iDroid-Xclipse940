@@ -79,6 +79,9 @@ long futex(void* addr, int op, int val, const struct timespec* ts = nullptr) {
 
 struct Worker;
 thread_local Worker* t_worker = nullptr;
+Lock g_start_lock;
+bool g_replacing_image = false;
+std::atomic<int> g_starting{0};
 struct Start {
   GuestRegs regs;
   uint32_t port;
@@ -99,6 +102,8 @@ void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
+  g_starting.fetch_sub(1, std::memory_order_release);
+  futex(&g_starting, FUTEX_WAKE_PRIVATE, INT_MAX);
   guest_signals_set_mask(th, s.sigmask);
   th->pthread_made = !s.whole_state;
   th->thread_port_key = s.port_key;
@@ -137,9 +142,20 @@ void* host_thread_main(void* arg) {
   const bool hold = s.suspended && thread_registered(th);
   if (hold) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   if (s.ready) sem_post(s.ready);
-  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
+  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;) {
+    if (thread_ending()) stop_if_suspended(th, nullptr);
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+  }
   idroid_enter_guest_regs(&s.regs.x[0]);
+}
+
+int start_host_guest(pthread_t* t, const pthread_attr_t* attr, Start* s) {
+  Hold h(g_start_lock);
+  if (g_replacing_image) return EAGAIN;
+  g_starting.fetch_add(1, std::memory_order_relaxed);
+  int err = create_host_thread(t, attr, host_thread_main, s);
+  if (err) g_starting.fetch_sub(1, std::memory_order_release);
+  return err;
 }
 
 // ---- workqueue ------------------------------------------------------------------
@@ -399,7 +415,7 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     --g_fail_worker_create_count;
     create_err = EAGAIN;
   } else {
-    create_err = create_host_thread(&t, &attr, host_thread_main, s);
+    create_err = start_host_guest(&t, &attr, s);
   }
   if (create_err != 0) {
     delete s;
@@ -475,8 +491,10 @@ void park_until_request(Worker* w) {
     w->next_idle = g_idle;
     g_idle = w;
   }
-  while (!w->wake.load(std::memory_order_acquire))
+  while (!w->wake.load(std::memory_order_acquire)) {
+    if (thread_ending()) stop_if_suspended(current_thread(), nullptr);
     futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  }
   t_constrained_worker = w->constrained;
 }
 
@@ -606,6 +624,9 @@ int worker_count() {
 }
 
 void reset_after_fork() {
+  new (&g_start_lock) Lock();
+  g_starting.store(0, std::memory_order_relaxed);
+  g_replacing_image = false;
   t_worker = nullptr;
   t_constrained_worker = false;
   // The child's one thread may be a background worker's copy: the process's own niceness.
@@ -626,7 +647,14 @@ void reset_after_fork() {
 }
 
 void kill_others() {
-  ILOG(kMissing, "execve: other threads of the old image are not stopped");
+  {
+    Hold h(g_start_lock);
+    g_replacing_image = true;
+  }
+  // A pthread already started by the host must publish its ThreadHost before we scan.
+  for (int n; (n = g_starting.load(std::memory_order_acquire)) != 0;)
+    futex(&g_starting, FUTEX_WAIT_PRIVATE, n);
+  end_other_guest_threads();
 }
 
 void kevent_request(bool manager) {
@@ -662,7 +690,7 @@ int start(Start* s) {
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&attr, 64 * 1024);
   pthread_t t;
-  int err = create_host_thread(&t, &attr, host_thread_main, s);
+  int err = start_host_guest(&t, &attr, s);
   pthread_attr_destroy(&attr);
   if (err) {
     delete s;
