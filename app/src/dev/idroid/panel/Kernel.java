@@ -24,6 +24,12 @@ final class Kernel {
     private static final String TAG = "iDroid";
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
     static final String DEFAULT_SERIAL = "F2LXJ0NN0D27";
+    /**
+     * In the "panel" preferences: how the phone boots with iOS's Dynamic Island, "off" (the
+     * iPhone 14's notch), "activities" (the island, shown with Live Activities) or "always"
+     * (also its idle pill): --dynamic-island's mode.
+     */
+    static final String DYNAMIC_ISLAND = "dynamic_island_mode";
     private static final String DEFAULT_PAD_SERIAL = "F2LXJ0NN0J31";
     private static final String DEFAULT_MAC_SERIAL = "C02MAC00IDRD";
     private static final String DEVICE_IDENTITY_PATH = "private/var/db/idroid/device-identity";
@@ -249,6 +255,11 @@ final class Kernel {
             if (display != null && !extra.contains("--phone-display")) {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
+            }
+            String island = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(DYNAMIC_ISLAND, "off");
+            if (!"off".equals(island) && !extra.contains("--dynamic-island")) {
+                cmd.add("--dynamic-island");
+                cmd.add(island);
             }
         }
         if (cpuDisplay) {
@@ -509,6 +520,7 @@ final class Kernel {
             switchTo(c, d);
         }
         File home = d.home(c), trash = trash(c);
+        GuestFiles.cancelAppCryptexBackfill(new File(home, "root"));
         trash.mkdirs();
         boolean moved = true;
         for (String name : new String[] {"root", "root.new", "firmware", "pending-shares", "mac-apps.new"}) {
@@ -534,12 +546,14 @@ final class Kernel {
     /** Whether ikernel.args leaves the app's own panel socket enabled. */
     private static boolean panelEnabled(java.util.List<String> extra, String expected) {
         String socket = expected;
-        for (int i = 0; i + 1 < extra.size(); ) {
+        for (int i = 0; i < extra.size(); ) {
             String option = extra.get(i++);
             if (!option.startsWith("-")) break;
-            if (BootStats.optionWidth(option) == 1) continue;
-            String value = extra.get(i++);
-            if ("--panel-socket".equals(option)) socket = value;
+            int width = BootStats.optionWidth(option);
+            if (width == 1) continue;
+            if (i + width - 1 > extra.size()) break;
+            if (width == 2 && "--panel-socket".equals(option)) socket = extra.get(i);
+            i += width - 1;
         }
         return expected.equals(socket);
     }
@@ -911,16 +925,18 @@ final class Kernel {
      */
     static String resolveBootSerial(String defaultSerial, String savedSerial, java.util.List<String> extra) {
         String effective = savedSerial != null ? savedSerial : defaultSerial;
-        for (int i = 0; i < extra.size(); i++) {
-            String arg = extra.get(i);
+        for (int i = 0; i < extra.size(); ) {
+            String arg = extra.get(i++);
             if (!arg.startsWith("-")) break;
-            if ("--serial".equals(arg) && i + 1 < extra.size()) {
-                String v = extra.get(++i);
+            int width = BootStats.optionWidth(arg);
+            if (width == 1) continue;
+            if (i + width - 1 > extra.size()) break;
+            if (width == 2 && "--serial".equals(arg)) {
+                String v = extra.get(i);
                 if (v.length() > 63) v = v.substring(0, 63);  // kernel/iokit.cpp g_serial_override[64]
                 effective = v.isEmpty() ? defaultSerial : v;
-            } else if (BootStats.optionWidth(arg) != 1 && i + 1 < extra.size()) {
-                i++;  // skip this option's value
             }
+            i += width - 1;
         }
         return effective;
     }

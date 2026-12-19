@@ -283,6 +283,25 @@ int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out =
   return at_path(dirfd, g, follow, host_out, guest_out, no_link_anywhere);
 }
 
+// The xsecurity of a *_extended call: a kauth_filesec in the guest's memory (darwin.h,
+// filesec_size), or none at 0. XNU's kauth_copyinfilesec reads it whole before the call does
+// anything else: EFAULT where it cannot be read, EINVAL where it is not one. The ACL is not
+// kept: no file here has one (open_extended, stat64_extended).
+int copy_in_filesec(uint64_t addr) {
+  if (!addr) return 0;
+  uint8_t header[d::kFilesecHeader];
+  if (!copy_in(header, addr, sizeof header)) return d::EFAULT_;
+  uint32_t magic, count;
+  memcpy(&magic, header, 4);
+  memcpy(&count, header + 36, 4);
+  const size_t whole = d::filesec_size(magic, count);
+  if (!whole) return d::EINVAL_;
+  uint8_t entry[d::kAclEntrySize];
+  for (size_t off = d::kFilesecHeader; off < whole; off += sizeof entry)
+    if (!copy_in(entry, addr + off, sizeof entry)) return d::EFAULT_;
+  return 0;
+}
+
 // A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
 // ENAMETOOLONG where it does not end within MAXPATHLEN (1024). `out` holds that many bytes.
 constexpr size_t kDarwinPathMax = 1024;
@@ -448,9 +467,9 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
       d::get_guest_crtime(src, -1, false, &sec, &nsec);  // leaves them where none is recorded
       d::set_guest_crtime(dst, -1, sec, nsec, false);
     }
-    uint32_t gperms = guest.st_mode & 07777;
-    uint32_t hperms = (st.st_mode & 07777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
-    if (gperms != hperms) d::set_guest_mode(dst, -1, gperms, false);
+    // The copy was made through the host, under the caller's umask; a clone keeps the
+    // source's mode whatever the umask, so it is set, not compared with what was asked for.
+    d::set_guest_mode(dst, -1, guest.st_mode & 07777, false);
     uint32_t fl = d::get_guest_flags(src, -1, false);
     if (d::g_macos_ssv) fl &= ~d::UF_TRACKED_;  // A copy has no claim on the source's versions.
     if (fl) d::set_guest_flags(dst, -1, fl, false);
@@ -567,8 +586,11 @@ size_t local_ino_slot(int32_t fsid, uint64_t ino) {
 constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptCmnExtended = 0x20, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
                    kFsoptResolveBeneath = 0x1000;
 // Darwin bsd/sys/attr.h: ATTR_CMNEXT_* share the fork bitmap.
-constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtNoFirmlinkPath = 0x20,
+constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtLinkId = 0x10, kCmnExtNoFirmlinkPath = 0x20,
                    kCmnExtRealDev = 0x40, kCmnExtRealFsid = 0x80;
+constexpr uint32_t kCmnExtKnown = kCmnExtRelPath | kCmnExtLinkId | kCmnExtNoFirmlinkPath |
+                                  kCmnExtRealDev | kCmnExtRealFsid;
+constexpr uint32_t kCmnExtValidMask = 0x1FFC, kForkValidMask = 0x3;
 
 // The caller holds the inode stripe. Older Data trees may already have
 // UF_TRACKED set without an ID. Allocate once, even on the first lookup.
@@ -586,11 +608,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
                    uint64_t size, uint64_t options, int fd = -1, bool dir_only = false, bool listed = false) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   memcpy(al, gp<uint8_t>(alist), 24);
-  uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4];
-  const uint32_t ext = al[5] & (kCmnExtRelPath | kCmnExtNoFirmlinkPath | kCmnExtRealDev | kCmnExtRealFsid);
-  if (ext && !(options & kFsoptCmnExtended)) return Sys::fail(d::EINVAL_);
+  uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4], fork = al[5];
+  const bool use_fork = (options & kFsoptCmnExtended) != 0;
+  const uint32_t ext = use_fork ? fork & kCmnExtKnown : 0;
+  if ((!use_fork && (fork & kCmnExtValidMask)) || (use_fork && (fork & kForkValidMask)))
+    return Sys::fail(d::EINVAL_);
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
-       vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
+       vol, dir, file, fork, (unsigned long long)options, (unsigned long long)size);
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
   // A name can be replaced between stat and the document ID query. Pin
   // the same inode for both, including no-follow bulk directory entries.
@@ -624,9 +648,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   uint32_t vol_known = 0x80000000u | 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 |
                        0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000 | 0x40000 |
                        0x80000 | 0x100000 | 0x200000 | 0x400000 | 0x800000 | 0x10000000 | 0x20000000 | 0x40000000;
-  if (!returned && ((common & ~kCmnKnown) || (dir & ~kDirKnown) || (file & ~kFileKnown) || (vol & ~vol_known))) {
-    ILOG(kMissing, "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x", guest_path,
-         common & ~kCmnKnown, vol & ~vol_known, dir & ~kDirKnown, file & ~kFileKnown);
+  if (!returned && ((common & ~kCmnKnown) || (dir & ~kDirKnown) || (file & ~kFileKnown) ||
+                    (vol & ~vol_known) || (use_fork && (fork & ~kCmnExtKnown)))) {
+    ILOG(kMissing, "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x fork %#x", guest_path,
+         common & ~kCmnKnown, vol & ~vol_known, dir & ~kDirKnown, file & ~kFileKnown,
+         use_fork ? fork & ~kCmnExtKnown : 0);
     return Sys::fail(d::EINVAL_);
   }
   bool is_dir = S_ISDIR(st.st_mode);
@@ -650,6 +676,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   for (int b = 0; b < 14; ++b)
     if (rf & (1u << b)) fixed += kFile[b];
   if (ext & kCmnExtRelPath) fixed += 8;
+  if (ext & kCmnExtLinkId) fixed += 8;
   if (ext & kCmnExtNoFirmlinkPath) fixed += 8;
   if (ext & kCmnExtRealDev) fixed += 4;
   if (ext & kCmnExtRealFsid) fixed += 8;
@@ -871,6 +898,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     if (len > path::kMax) return Sys::fail(d::ENAMETOOLONG_);
     o.ref(rel, static_cast<uint32_t>(len));
   }
+  if (ext & kCmnExtLinkId) o.put64(st.st_ino);
   if (ext & kCmnExtNoFirmlinkPath) {
     const char* prefix = firmlink_mount(guest_path);
     // A valid guest path can grow past MAXPATHLEN when expanded.
@@ -1154,24 +1182,21 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
       case 0x20000: memcpy(&new_mode, p, 4); has_mode = mode_given = true; break;  // ATTR_CMN_ACCESSMASK
       case 0x40000: memcpy(&new_flags, p, 4); has_flags = true; break;  // ATTR_CMN_FLAGS
       case 0x400000: {  // ATTR_CMN_EXTENDED_SECURITY
-        // A reference to a kauth_filesec (sys/kauth.h: a magic, the owner's and the group's
-        // 16-byte ids, then the ACL: a count, flags, entries of 24 bytes; a count of -1 is
-        // no ACL, and no entries: the reference's length is that of the whole, a length up
-        // to the count is refused, tests/abi/setattrlist.c). XNU takes none that is not
-        // whole, and neither does this, though the ACL itself is not kept.
+        // A reference to a kauth_filesec (darwin.h, filesec_size): the reference's length is
+        // that of the whole, a length up to the count is refused (tests/abi/setattrlist.c).
+        // XNU takes none that is not whole, and neither does this, though the ACL itself is
+        // not kept.
         int32_t ref_off;
         uint32_t ref_len, magic, count;
         memcpy(&ref_off, p, 4);
         memcpy(&ref_len, p + 4, 4);
         // The data is after its reference: an offset back is refused, wherever it leads.
         int64_t start = static_cast<int64_t>(p - data) + ref_off;
-        if (ref_off < 0 || start + 44 > static_cast<int64_t>(size)) return Sys::fail(d::EINVAL_);
+        if (ref_off < 0 || start + static_cast<int64_t>(d::kFilesecHeader) > static_cast<int64_t>(size)) return Sys::fail(d::EINVAL_);
         memcpy(&magic, data + start, 4);
         memcpy(&count, data + start + 36, 4);
-        const bool no_acl = count == 0xffffffffu;
-        uint64_t whole = 44 + (no_acl ? 0 : static_cast<uint64_t>(count) * 24);
-        if (magic != 0x012cc16du || (!no_acl && count > 128) || whole != ref_len ||
-            static_cast<uint64_t>(start) + whole > size)
+        const uint64_t whole = d::filesec_size(magic, count);
+        if (!whole || whole != ref_len || static_cast<uint64_t>(start) + whole > size)
           return Sys::fail(d::EINVAL_);
         dropped |= 1u << b;
         break;
@@ -2321,24 +2346,19 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_mkdir: case B_mkdirat: case B_mkdir_extended: {
-      // mkdir_extended(path, uid, gid, mode, xsecurity): Finder's copy helper makes each folder
-      // with it. KAUTH_UID_NONE/KAUTH_GID_NONE (or -1) leave the creator's; ACLs are not kept.
-      bool isat = n == B_mkdirat, ext = n == B_mkdir_extended;
+      // mkdir_extended(path, uid, gid, mode, xsecurity), Finder's (mkdirx_np) for each folder
+      // it copies: XNU only audits uid and gid, as a new directory is its creator's, and
+      // takes the ACL xsecurity carries, which is checked here and not kept: a mkdir.
+      bool isat = n == B_mkdirat;
+      if (n == B_mkdir_extended && (e = copy_in_filesec(a[4]))) { *out = Sys::fail(e); return true; }
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);  // checked and made with no attach placing a volume between
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      uint32_t want = static_cast<uint32_t>(a[ext ? 3 : isat ? 2 : 1]) & 07777;
-      if (ext && static_cast<int32_t>(a[3]) == -1) want = 0777;
+      uint32_t want = static_cast<uint32_t>(a[isat ? 2 : n == B_mkdir_extended ? 3 : 1]) & 07777;
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
-      uint32_t uid = proc::cred().euid, gid = proc::cred().egid;
-      if (ext && proc::cred().euid == 0) {
-        auto given = [](uint64_t v) { uint32_t x = static_cast<uint32_t>(v); return x != 0xffffffffu && x != proc::kAuthIdNone; };
-        if (given(a[1])) uid = static_cast<uint32_t>(a[1]);
-        if (given(a[2])) gid = static_cast<uint32_t>(a[2]);
-      }
-      d::set_owner(hp, -1, uid, gid, true, true);
+      d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
       *out = Sys::ok();
       return true;
     }
@@ -2386,6 +2406,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
+      // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
+      if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -2395,6 +2417,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // RENAME_NOFOLLOW_ANY 0x10, as FSOPT_NOFOLLOW_ANY answers above: the resolver stops at
       // the first link in the middle of either path.
       const bool no_links = (fl & 0x10) != 0;
+      // A flag renameatx_np does not have is EINVAL before either path is looked at:
+      // RENAME_SECLUDE 0x1, RENAME_SWAP 0x2, RENAME_EXCL 0x4, RENAME_NOFOLLOW_ANY 0x10 and
+      // RENAME_RESOLVE_BENEATH 0x20 are all there are (0x8 is reserved, and refused).
+      if (fl & ~0x37u) { *out = Sys::fail(d::EINVAL_); return true; }
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp, nullptr, no_links)) ||
           (e = at(fd2, a[isat ? 3 : 1], false, hp2, nullptr, no_links))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true) || sandbox::host_path_denied(hp2, true)) {
@@ -2451,6 +2477,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_chmod: case B_fchmodat: {
       bool isat = n == B_fchmodat;
+      if (isat && (static_cast<uint32_t>(a[3]) & ~d::AT_ATTR_FLAGS_)) { *out = Sys::fail(d::EINVAL_); return true; }
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       int r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[isat ? 2 : 1]));
@@ -2472,6 +2499,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_chown: case B_lchown: case B_fchown: case B_fchownat: {
       // (path|fd, uid, gid) / fchownat(dirfd, path, uid, gid, flag); -1 keeps a value
       struct stat st;
+      if (n == B_fchownat && (static_cast<uint32_t>(a[4]) & ~d::AT_ATTR_FLAGS_)) { *out = Sys::fail(d::EINVAL_); return true; }
       bool follow = n != B_lchown && !(n == B_fchownat && (a[4] & 0x20 /*AT_SYMLINK_NOFOLLOW*/));
       int fd = n == B_fchown ? static_cast<int>(a[0]) : -1;
       if (fd < 0) {
@@ -2583,9 +2611,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
     // installs from stalling on host block-device flushes during boot.
-    case B_fsync: case B_fsync_nocancel:
-      *out = fcntl(static_cast<int>(a[0]), F_GETFD) < 0 ? Sys::fail(d::EBADF_) : Sys::ok();
+    // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
+    case B_fsync: case B_fsync_nocancel: {
+      struct stat st;
+      if (fstat(static_cast<int>(a[0]), &st)) *out = Sys::fail(d::EBADF_);
+      else if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(static_cast<int>(a[0])))) *out = Sys::fail(d::EINVAL_);
+      else *out = Sys::ok();
       return true;
+    }
     case B_sync: *out = Sys::ok(); return true;
     case B_chdir:
       if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
@@ -2734,19 +2767,36 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_flock: {
-      const int op = static_cast<int>(a[1]);
-      threads::BlockingGuard bg(!(op & LOCK_NB));
-      *out = host(flock(static_cast<int>(a[0]), op));
+      // XNU reads the operation a bit at a time where Linux wants exactly one of them:
+      // LOCK_UN wins over the locks, LOCK_EX over LOCK_SH, other bits are ignored, and an
+      // operation that names none of the three is EBADF. Only a file can be locked: a pipe
+      // or a socket is ENOTSUP. (A named pipe is left to the host, which locks it: open's
+      // O_SHLOCK and O_EXLOCK take the same lock of one here.) The bits themselves are the
+      // same on both.
+      const int fd = static_cast<int>(a[0]), op = static_cast<int>(a[1]);
+      const int lock = (op & LOCK_UN) ? LOCK_UN : (op & LOCK_EX) ? LOCK_EX : (op & LOCK_SH) ? LOCK_SH : 0;
+      struct stat st;
+      if (fstat(fd, &st)) { *out = Sys::fail(d::EBADF_); return true; }
+      if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(fd))) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (!lock) { *out = Sys::fail(d::EBADF_); return true; }
+      threads::BlockingGuard bg(lock != LOCK_UN && !(op & LOCK_NB));
+      *out = host(flock(fd, lock | (op & LOCK_NB)));
       return true;
     }
     case B_getdtablesize: *out = Sys::ok(1000); return true;
-    case B_umask: *out = Sys::ok(umask(static_cast<mode_t>(a[0]))); return true;
-    case B_mkfifo: {
+    // umask_extended(newmask, xsecurity): XNU sets the mask and does not look at xsecurity, so
+    // not even a filesec of another magic fails it. mkfifo_extended(path, uid, gid, mode,
+    // xsecurity): as mkdir_extended, the ACL is checked and not kept, uid and gid only audited.
+    case B_umask: case B_umask_extended:
+      *out = Sys::ok(umask(static_cast<mode_t>(a[0])));
+      return true;
+    case B_mkfifo: case B_mkfifo_extended: {
+      if (n == B_mkfifo_extended && (e = copy_in_filesec(a[4]))) { *out = Sys::fail(e); return true; }
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      *out = host(mkfifo(hp, static_cast<mode_t>(a[1])));
+      *out = host(mkfifo(hp, static_cast<mode_t>(a[n == B_mkfifo_extended ? 3 : 1])));
       return true;
     }
     case B_pathconf: case B_fpathconf: {
@@ -2913,6 +2963,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = fd_guest_path(dfd, dir_guest))) { *out = Sys::fail(e); return true; }
       if (a[4] & 0x40) {  // FSOPT_LIST_SNAPSHOT (fs_snapshot_list): volumes here have none
         *out = Sys::ok(0);
+        return true;
+      }
+      // XNU accepts bulk listings only with the required attributes and no volume
+      // group; check the whole attrlist before reading entries, whose offset moves.
+      uint32_t al[6];
+      if (!copy_in(al, a[1], sizeof al)) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      constexpr uint32_t kRequired = 0x1u /*ATTR_CMN_NAME*/ | 0x80000000u /*RETURNED_ATTRS*/;
+      if (al[2] || (al[1] & kRequired) != kRequired || (al[5] & kForkValidMask)) {
+        *out = Sys::fail(d::EINVAL_);
         return true;
       }
       char dir_host[path::kMax];

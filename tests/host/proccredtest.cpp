@@ -275,6 +275,13 @@ int main() {
   check(!stale, "a permission check never sees a group neither list has");
   proc::cred() = root;
 
+  // XNU's PROC_SETTOKEN_SETUGID: only a call that changes the credential taints the process.
+  proc::cred() = {0, 0, 0, 10, 10, 10, false};
+  check(proc::set_ids(false, cred::kSet, 0, 0, &snapshot) && !snapshot.sugid,
+        "a set-ID call that changes nothing leaves the process untainted");
+  check(proc::set_ids(true, cred::kSetEffective, 20, 0, &snapshot) && snapshot.sugid && proc::cred().sugid,
+        "a set-ID call that changes an id taints the process");
+
   printf("proccredtest: %s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;
 }

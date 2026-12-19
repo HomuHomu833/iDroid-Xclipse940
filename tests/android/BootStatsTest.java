@@ -76,6 +76,8 @@ public class BootStatsTest {
             throw new AssertionError("GPU after package flag");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--tweaks", "--gpu", "@host")))
             throw new AssertionError("GPU after tweak flag");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--dynamic-island", "always", "--gpu", "@host")))
+            throw new AssertionError("GPU after the Dynamic Island's mode");
         for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--avc-decoder", "--hevc-decoder",
                 "--vp9-decoder", "--av1-decoder"}) {
             if (BootStats.optionWidth(flag) != 1) throw new AssertionError("expected width 1 for " + flag);
@@ -161,6 +163,21 @@ public class BootStatsTest {
             throw new AssertionError("not running: open without a restart prompt");
         if (!BootStats.macDesktopRestartNeeded("", base))
             throw new AssertionError("unknown running spec: offer the restart prompt");
+
+        // Input-device options take six values; scanners must skip all of them.
+        for (String flag : new String[]{"--keyboard", "--mouse", "--gamepad"}) {
+            if (BootStats.optionWidth(flag) != 7) throw new AssertionError("width 7 for " + flag);
+            java.util.List<String> cmd = new java.util.ArrayList<>(java.util.Arrays.asList(
+                    "ikernel", flag, "0", "1", "2", "3", "uuid", "name", "--gpu", "@host"));
+            if (!BootStats.requestsGpu(cmd)) throw new AssertionError("GPU after " + flag);
+            java.util.List<String> deviceFiltered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                    flag, "0", "1", "2", "3", "uuid", "name", "--sileo", "--tweaks", "--gpu", "@host"));
+            if (!deviceFiltered.equals(java.util.Arrays.asList(
+                    flag, "0", "1", "2", "3", "uuid", "name", "--gpu", "@host")))
+                throw new AssertionError("device args after " + flag + ": " + deviceFiltered);
+            checkPanelSpec(base, java.util.Arrays.asList(
+                    flag, "0", "1", "2", "3", "uuid", "name", "--panel", "1920x1080@160"), "1920x1080@160");
+        }
         System.out.println("BootStats OK");
     }
 }
