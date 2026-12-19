@@ -9,6 +9,7 @@
 #include <string>
 
 #include "../../kernel/sandbox.h"
+#include "../../kernel/seatbelt.h"
 
 namespace sb = idroid::sandbox;
 
@@ -317,12 +318,77 @@ static void test_container_manager_auth() {
         !sb::may_manage_containers(501, false, false, app_a, "/usr/libexec/secinitd"));
 }
 
+static void test_seatbelt_rules() {
+  using namespace idroid::seatbelt;
+  auto profile = Profile::parse(R"sb(
+    (version 1)
+    (allow file-write* (subpath "/scratch/"))
+    (deny file-write* (literal "/scratch/brew"))
+    (allow file-write* (regex #"^/dev/fd/[0-9]+$") (regex #"^/dev/tty[a-z0-9]*$"))
+    (deny file-write*)
+    (deny file-read* (subpath "/Users/darwin/Documents"))
+    (deny network*)
+    (allow network-outbound (to unix-socket (path-literal "/scratch/service.sock")))
+    (deny mach-lookup)
+    (allow mach-lookup (global-name "org.example.allowed") (xpc-service-name "org.example.worker"))
+    (deny process-exec)
+    (allow process-exec (literal "/bin/ps") (with no-sandbox))
+    (allow default)
+  )sb");
+  check("Seatbelt parses supported file, network and Mach rules", profile.has_value());
+  if (!profile) return;
+  check("Seatbelt allows writes inside the scratch subtree",
+        profile->permits({"file-write-create", Subject::Path, "/scratch/file"}));
+  check("Seatbelt rejects a similarly named sibling directory",
+        !profile->permits({"file-write-data", Subject::Path, "/scratch-copy/file"}));
+  check("Seatbelt applies the later matching filtered deny inside an allowed subtree",
+        !profile->permits({"file-write-data", Subject::Path, "/scratch/brew"}));
+  check("Seatbelt matches Homebrew's device path regexes without widening the grants",
+        profile->permits({"file-write-data", Subject::Path, "/dev/fd/17"}) &&
+        profile->permits({"file-write-data", Subject::Path, "/dev/ttys001"}) &&
+        !profile->permits({"file-write-data", Subject::Path, "/dev/fd/17/other"}) &&
+        !profile->permits({"file-write-data", Subject::Path, "/dev/tty-service"}));
+  check("Seatbelt denies reads inside an excluded subtree",
+        !profile->permits({"file-read-data", Subject::Path, "/Users/darwin/Documents/notes"}));
+  check("Seatbelt uses the profile default for unmatched known operations",
+        profile->permits({"file-read-data", Subject::Path, "/scratch/file"}));
+  check("Seatbelt denies outbound TCP including loopback", !profile->permits({"network-outbound"}));
+  check("Seatbelt allows a named Unix socket",
+        profile->permits({"network-outbound", Subject::UnixSocket, "/scratch/service.sock"}));
+  check("Seatbelt denies other Unix sockets",
+        !profile->permits({"network-outbound", Subject::UnixSocket, "/scratch/other.sock"}));
+  check("Seatbelt allows only the named services within their matching scopes",
+        profile->permits({"mach-lookup", Subject::GlobalService, "org.example.allowed"}) &&
+        profile->permits({"mach-lookup", Subject::XpcService, "org.example.worker"}) &&
+        !profile->permits({"mach-lookup", Subject::GlobalService, "org.example.worker"}) &&
+        !profile->permits({"mach-lookup", Subject::GlobalService, "org.example.denied"}));
+  check("Seatbelt denies checks without a resolved file or Mach subject",
+        !profile->permits({"file-read-data"}) && !profile->permits({"mach-lookup"}));
+  auto ps = profile->evaluate({"process-exec", Subject::Path, "/bin/ps"});
+  auto other = profile->evaluate({"process-exec", Subject::Path, "/bin/sh"});
+  check("Seatbelt returns the exec modifier only for the matched executable",
+        ps.allow && ps.no_sandbox && !other.allow && !other.no_sandbox);
+  check("Seatbelt rejects path traversal in rules and requests",
+        !profile->permits({"file-write-create", Subject::Path, "/scratch/../brew"}) &&
+        !Profile::parse(R"sb((version 1) (deny default) (allow file-write* (literal "/scratch/../brew")))sb"));
+  check("Seatbelt rejects unsupported filters and modifiers",
+        !Profile::parse(R"sb((version 1) (allow default) (deny file-write* (regex #"^/(x|y)")))sb") &&
+        !Profile::parse(R"sb((version 1) (allow default) (deny file-write* (regex #"^/[9-0]")))sb") &&
+        !Profile::parse(R"sb((version 1) (allow default) (allow process-exec (with no-sandbox)))sb"));
+  check("Seatbelt rejects a wrong version, duplicate default, and incomplete profile",
+        !Profile::parse("(version 2) (allow default)") &&
+        !Profile::parse("(version 1) (allow default) (deny default)") &&
+        !Profile::parse("(version 1) (deny file-write*)") &&
+        !Profile::parse("(version 1) (deny default) (allow file-write* (literal"));
+}
+
 int main() {
   test_hmac_rfc4231();
   test_tokens();
   test_paths_and_containers();
   test_extension_table_and_policy();
   test_container_manager_auth();
+  test_seatbelt_rules();
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
 }
