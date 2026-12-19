@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <vector>
+#include <string>
 
 #include "cred.h"
 #include "trap.h"
@@ -123,6 +124,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a);
 // guest_env gives it.
 [[noreturn]] void exec_replace(const char* path, const char* const* argv);
 trap::Sys fork();
+trap::Sys wait_id(trap::Ctx& c, const uint64_t* a);
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);
 // proc_info(PROC_INFO_CALL_TERMINATE)'s action: send SIGKILL to a guest process (the
@@ -259,6 +261,7 @@ enum : uint32_t {
 // -1 where no live process carries that id.
 int coalition_type_of(uint64_t cid);
 // Set a coalition's Darwin-background policy. Returns 0, ESRCH, ENOTSUP or EINVAL.
+int coalition_policy_get(uint64_t cid, uint32_t flavor, uint32_t* value);
 int coalition_policy_set(uint64_t cid, uint32_t flavor, uint32_t value);
 
 struct Transfers {
@@ -348,6 +351,8 @@ int32_t asid_of_pid(int32_t pid);
 bool audit_session_in_use(int32_t asid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
+void publish_profile(const std::string& source);
+bool profile_of_pid(int32_t pid, std::string& source);
 bool sandboxed(int32_t pid);
 // Whether the running executable image carries a container-bypass entitlement (published at
 // exec in shared process state so remote sandbox_check queries use the running image's policy

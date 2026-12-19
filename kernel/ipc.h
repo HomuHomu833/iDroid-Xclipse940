@@ -83,8 +83,10 @@ int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_
 uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
+uint64_t semaphore_signal_thread(uint32_t name, uint32_t thread);
 // timeout_ns < 0: forever. A supplied signal name (even zero) must be checked before waiting.
-uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_t> signal_name = std::nullopt);
+uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_t> signal_name = std::nullopt,
+                        uint64_t thread_key = 0);
 // How many threads are in semaphore_wait on it, asleep or about to be (tests/host); -1: no semaphore.
 int semaphore_waiters(uint32_t name);
 

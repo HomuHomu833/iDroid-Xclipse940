@@ -46,6 +46,7 @@
 #include "memobj.h"
 #include "network_route.h"
 #include "path.h"
+#include "sandbox.h"
 #include "shm.h"
 #include "trap.h"
 #include "vm.h"
@@ -1752,6 +1753,7 @@ struct Address {
     if (src[1] == 1) return read_local(reinterpret_cast<const char*>(src + 2), size - 2, for_bind);
     int family = src[1] == 2 ? AF_INET : src[1] == 30 ? AF_INET6 : AF_UNSPEC;
     if (!family) return d::EAFNOSUPPORT_;
+    if (sandbox::network_denied(for_bind ? "network-bind" : "network-outbound")) return d::EPERM_;
     len = family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
     if (size < len) return d::EINVAL_;
     memcpy(&storage, src, len);
@@ -1791,6 +1793,8 @@ struct Address {
     name[n] = 0;
     char ignored[path::kMax], resolved[path::kMax];
     if (int e = path::resolve(name, !for_bind, ignored, resolved)) return e;
+    if (sandbox::network_denied(for_bind ? "network-bind" : "network-outbound", resolved))
+      return d::EPERM_;
     std::string host(path::root(), path::root_len());
     host += resolved;
     if (host.size() < sizeof un.sun_path) {
@@ -4688,10 +4692,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_listen:
+      if (sandbox::network_denied("network-inbound")) { *out = Sys::fail(d::EPERM_); return true; }
       *out = listen_socket(fd, static_cast<int>(a[1]));
       if (!out->err) kevent::socket_ready(fd);
       return true;
     case B_accept: case B_accept_nocancel: {
+      if (sandbox::network_denied("network-inbound")) { *out = Sys::fail(d::EPERM_); return true; }
       threads::BlockingGuard bg(threads::fd_may_block(fd));
       *out = accept_socket(fd, a[1], a[2]);
       return true;

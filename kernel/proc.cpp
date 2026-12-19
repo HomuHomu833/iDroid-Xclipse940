@@ -140,6 +140,14 @@ struct DyldInfo {
 constexpr int32_t kJetsamForegroundSupport = 90;
 constexpr int32_t kJetsamBackground = 40;  // background apps and their extensions (measured)
 
+static char* copy_profile(const char* source) {
+  if (!source) return nullptr;
+  const size_t len = strlen(source) + 1;
+  auto* copy = shm::make<char>(len);
+  memcpy(copy, source, len);
+  return copy;
+}
+
 struct Proc {
   DyldInfo dyld;
   bool used;
@@ -176,6 +184,7 @@ struct Proc {
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
+  char* seatbelt_source;  // Shared snapshot for policy checks by other processes.
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   bool sandbox_bypass;            // running executable has container-bypass entitlement (set at exec)
   bool tweak_injected;            // managed opt-in injector applied by ikernel
@@ -199,6 +208,7 @@ struct Proc {
   std::atomic<bool> has_container;
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
+  uint32_t suppression;           // Shared by all live members of a jetsam coalition.
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
@@ -350,6 +360,8 @@ int take_task(Proc& p) {
 // The initial process handles teardown while alive. Standalone programs
 // can leave descendants behind when the initial process itself exits.
 void retire(Proc& p) {
+  if (p.seatbelt_source) shm::free(p.seatbelt_source);
+  p.seatbelt_source = nullptr;
   p.cleanup_pending = true;
   p.used = false;
 }
@@ -945,6 +957,7 @@ static int validate_exec_image_impl(const char* path_in, const char* base) {
     char host_path[path::kMax];
     int e = path::resolve(path_buf, true, host_path, nullptr, base);
     if (e) return e;
+    if (sandbox::host_path_denied(host_path, false, "process-exec")) return d::EPERM_;
     if (access(host_path, X_OK) != 0) return d::err(errno);
     int sfd = open(host_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (sfd < 0) {
@@ -1331,7 +1344,7 @@ static void prepare_exec_replace();
     if (trap::entitlement(resolved, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
   if (trap::entitlement(resolved, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
   if (profile) set_sandboxed();
-  sandbox::on_exec(resolved);
+  sandbox::on_exec(resolved, argc, argv);
   probes_enable(only_matches(resolved));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
@@ -2547,9 +2560,15 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.asid = self().asid ? self().asid : 100000;
     p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
     p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
+    for (const auto& member : g->procs)
+      if (&member != &p && member.used && !member.exited && member.coalition_id[1] == p.coalition_id[1]) {
+        p.suppression = member.suppression;
+        break;
+      }
     p.start_abstime = commpage::absolute_time();
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
+    p.seatbelt_source = copy_profile(self().seatbelt_source);
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) {
       snprintf(p.container, sizeof p.container, "%s", spawn_container);
@@ -2806,9 +2825,15 @@ trap::Sys fork() {
     p.asid = self().asid ? self().asid : 100000;
     p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
     p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
+    for (const auto& member : g->procs)
+      if (&member != &p && member.used && !member.exited && member.coalition_id[1] == p.coalition_id[1]) {
+        p.suppression = member.suppression;
+        break;
+      }
     p.start_abstime = commpage::absolute_time();
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
+    p.seatbelt_source = copy_profile(self().seatbelt_source);
     p.sandboxed = self().sandboxed;
     p.sandbox_bypass = self().sandbox_bypass;
     {
@@ -2985,6 +3010,20 @@ int assume_identity(uint32_t uid, uint32_t gid) {
 // The Sandbox policy. Profiles are not evaluated here, so nothing is ever denied; what is
 // kept is whether a process has had one applied, which programs ask about themselves
 // (sandbox_check with no operation) and some insist on.
+void publish_profile(const std::string& source) {
+  shm::Hold h(g->lock);
+  self().seatbelt_source = copy_profile(source.c_str());
+  self().sandboxed = true;
+}
+
+bool profile_of_pid(int32_t pid, std::string& source) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  if (p->seatbelt_source) source = p->seatbelt_source;
+  return true;
+}
+
 void set_sandboxed() { self().sandboxed = true; }
 
 bool sandboxed(int32_t pid) {
@@ -3280,20 +3319,29 @@ int coalition_type_of(uint64_t cid) {
   return type;
 }
 
-// coalition_policy_set(cid, flavor, value): set a jetsam coalition's Darwin-background policy,
-// which XNU applies to its tasks. Nothing here throttles tasks by coalition, so the policy is
-// only recorded as asked; the answer is the errno a system without the feature gives: ESRCH where
-// no process is in the coalition, ENOTSUP where it is a resource coalition, and EINVAL where the
-// flavor or the value is not one of the two the call knows.
+// Record the requested background policy for the lifetime of the jetsam coalition.
+// Android has no corresponding coalition scheduler.
+static int suppression_policy(uint64_t cid, uint32_t flavor, uint32_t* value, bool set) {
+  shm::Hold h(g->lock);
+  int error = ESRCH;
+  for (auto& p : g->procs) {
+    if (!cid || !p.used || p.exited || p.host_pid <= 0) continue;
+    if (p.coalition_id[0] == cid && error) error = ENOTSUP;
+    if (p.coalition_id[1] != cid) continue;
+    if (flavor != kCoalitionPolicySuppress || (set && *value > kCoalitionPolicySuppressDarwinBg)) return EINVAL;
+    if (set) p.suppression = *value;
+    else *value = p.suppression;
+    error = 0;
+  }
+  return error;
+}
+
 int coalition_policy_set(uint64_t cid, uint32_t flavor, uint32_t value) {
-  int type = coalition_type_of(cid);
-  if (type < 0) return ESRCH;
-  if (type != kCoalitionJetsam) return ENOTSUP;
-  if (flavor != kCoalitionPolicySuppress) return EINVAL;
-  if (value > kCoalitionPolicySuppressDarwinBg) return EINVAL;
-  ILOG(kLoad, "coalition policy %u for coalition %llu from pid %d", value,
-       static_cast<unsigned long long>(cid), self().pid);
-  return 0;
+  return suppression_policy(cid, flavor, &value, true);
+}
+
+int coalition_policy_get(uint64_t cid, uint32_t flavor, uint32_t* value) {
+  return suppression_policy(cid, flavor, value, false);
 }
 
 int list_coalitions(int type, bool own_only, uint32_t euid, CoalitionEntry* out, int max_out) {
@@ -3523,12 +3571,19 @@ bool take_child_exited() {
 }
 
 namespace {
+// Darwin waitid's idtype_t and option bits differ from Linux's (bsd/sys/wait.h).
+struct WaitId {
+  int type, id, events;
+  uint64_t address;
+  bool peek;
+};
+
 // wait4 and SIGCHLD autoreap share selection and ownership. A wildcard host
 // wait could consume a failed spawn's status before its caller sees the error.
 // Keep the lock across each nonblocking wait so a recycled PID cannot match.
 // ru, when given, gets the reaped child's resource usage (wait4's rusage).
 trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
-                     struct rusage* ru = nullptr) {
+                     struct rusage* ru = nullptr, const WaitId* query = nullptr) {
   // A silent host death (e.g. SIGTERM) can leave both the observer and
   // a wildcard waiter asleep. Keep active waits shorter than the idle scan.
   constexpr int64_t kPollNs = 50000000;
@@ -3547,12 +3602,43 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
       shm::Hold h(g->lock);
       for (auto& p : g->procs) {
         if (!p.used || p.auto_collect || p.ppid != self().pid) continue;
+        if (query && ((query->type == 1 && p.pid != query->id) ||
+                      (query->type == 2 && p.pgid != query->id))) continue;
         if (selector > 0 && p.pid != selector) continue;
         if (selector == 0 && p.pgid != self().pgid) continue;
         if (selector < -1 && p.pgid != -static_cast<int64_t>(selector)) continue;
         if (p.spawn_pending || p.host_pid <= 0) {
           live = true;
           continue;
+        }
+        if (query) {
+          // Peek before copying out so EFAULT and WNOWAIT both preserve the child's status.
+          siginfo_t info{};
+          int flags = query->events | WNOHANG | WNOWAIT;
+          if (query->events && ::waitid(P_PID, p.host_pid, &info, flags) < 0) {
+            if (errno == ECHILD) continue;
+            return trap::Sys::fail(d::err(errno));
+          }
+          if (!info.si_pid) {
+            live = true;
+            continue;
+          }
+          // LP64 user64_siginfo_t (bsd/sys/signal.h), SIGCHLD is 20 in Darwin.
+          int32_t record[26] = {20, 0, info.si_code, p.pid, 0, info.si_status};
+          const bool exited = info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED;
+          if (info.si_code == CLD_EXITED && p.exit_reported && WIFSIGNALED(p.status)) {
+            record[2] = (p.status & 0x80) ? CLD_DUMPED : CLD_KILLED;
+            record[5] = WTERMSIG(p.status);
+          } else if (info.si_code != CLD_EXITED) {
+            record[5] = linux_signal_to_darwin(info.si_status);
+          }
+          if (!trap::copy_out(query->address, record, sizeof record)) return trap::Sys::fail(d::EFAULT_);
+          if (query->peek) return trap::Sys::ok();
+          if (!exited) {
+            if (::waitid(P_PID, p.host_pid, &info, query->events | WNOHANG) < 0)
+              return trap::Sys::fail(d::err(errno));
+            return trap::Sys::ok();
+          }
         }
         if (g_self != 0 && !p.exited) {
           // Save the final status before a consuming syscall. Even if the
@@ -3689,6 +3775,23 @@ void add_children_usage(const struct rusage& ru) {
 void children_usage(struct rusage* out) {
   shm::Hold h(g->lock);
   *out = self().children_ru;
+}
+
+trap::Sys wait_id(trap::Ctx& c, const uint64_t* a) {
+  const uint32_t opts = a[3];
+  WaitId query{static_cast<int>(a[0]), static_cast<int>(a[1]), 0, a[2], (opts & 32) != 0};
+  if (!opts || (opts & ~0x3du) || query.type < 0 || query.type > 2 || (query.type && query.id < 0))
+    return trap::Sys::fail(d::EINVAL_);
+  if (opts & 4) query.events |= WEXITED;
+  if (opts & 8) query.events |= WSTOPPED;
+  if (opts & 16) query.events |= WCONTINUED;
+  if (guest_sigchld_autoreap()) reap_auto_reaped_children();
+  int status = 0;
+  struct rusage usage{};
+  auto result = wait_child(-1, (opts & 1) ? WNOHANG : 0, status, c.th, &usage, &query);
+  if (result.err) return result;
+  if (result.v0) add_children_usage(usage);
+  return trap::Sys::ok();
 }
 
 // wait4(pid, status*, options, rusage*)

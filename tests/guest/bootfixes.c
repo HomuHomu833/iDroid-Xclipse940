@@ -90,6 +90,15 @@ int main(int argc, char** argv) {
   }
   int bad = 0;
   {
+    // XNU security/mac_base.c dispatches only after copying a bounded policy name.
+    int ok = __mac_syscall(NULL, 0, NULL) == -1 && errno == EFAULT;
+    ok &= __mac_syscall("01234567890123456789012345678901", 0, NULL) == -1 && errno == ENAMETOOLONG;
+    ok &= __mac_syscall("idroid-unknown", 0, NULL) == -1 && errno == ENOPOLICY;
+    ok &= __mac_syscall("Sandbox", 4, NULL) == -1 && errno == EFAULT;
+    printf("MAC dispatch: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+  {
     // Activity Monitor reads an out-of-line array, with separate CPU and word counts.
     mach_port_t host = mach_host_self();
     natural_t cpus = 0;

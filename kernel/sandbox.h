@@ -532,7 +532,11 @@ inline bool may_manage_containers(uint32_t euid, bool container_manager_entitlem
 void init();
 void before_fork();
 void after_fork(bool is_child);
-void on_exec(const char* canonical_exe_path);
+void on_exec(const char* canonical_exe_path, int argc, char* const* argv);
+int apply_profile();
+bool fd_denied(int fd, const char* operation);
+bool network_denied(const char* operation, const char* local = nullptr);
+int check_profile(int32_t pid, const char* operation, const char* subject, bool* denied);
 
 enum class CheckResult {
   kAllow,
@@ -541,7 +545,7 @@ enum class CheckResult {
   kNoSuchProcess,  // target_pid does not exist
 };
 
-bool host_path_denied(const char* host_path, bool need_write);
+bool host_path_denied(const char* host_path, bool need_write, const char* operation = nullptr);
 bool guest_path_denied(const char* guest_path, bool need_write);
 CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write);
 bool caller_may_manage_containers();

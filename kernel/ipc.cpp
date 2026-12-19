@@ -129,6 +129,7 @@ struct Port {
   Kind kind;
   mig::Kobj kobj;
   uint64_t kobj_data;
+  uint64_t waiting_on;  // Thread port: generation-tagged semaphore, cleared by a directed wake.
   uint32_t io_next;  // another live attachment of the same registry node
   uint64_t interest_wake;     // generation-tagged wake port for IOKit notifications
   uint32_t interest_service;  // retained provider port for kIoInterest
@@ -2816,7 +2817,32 @@ uint64_t semaphore_signal(uint32_t name, bool all) {
   return 0;
 }
 
-uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_t> signal_name) {
+uint64_t semaphore_signal_thread(uint32_t name, uint32_t thread) {
+  IpcHold h;
+  uint32_t target = 0;
+  if (thread) {
+    Entry* e = entry(thread);
+    if (!e || !e->send_urefs || e->port == kDead || !e->port) return 4;
+    target = e->port;
+    const Port& t = g->ports[target];
+    if (!t.alive || t.gen != e->port_gen || t.kobj != mig::Kobj::kThread) return 4;
+  }
+  Port* p = semaphore_port(name);
+  if (!p) return not_a_semaphore(name);
+  const uint32_t id = static_cast<uint32_t>(p - g->ports);
+  // A null thread selects any current waiter. Neither form posts a count for a future wait.
+  for (uint32_t i = target ? target : 1; i < (target ? target + 1 : g->port_hi); ++i) {
+    Port& t = g->ports[i];
+    if (!t.used || !t.alive || t.waiting_on != port_key(id)) continue;
+    t.waiting_on = 0;
+    wake(id, true);
+    return 0;
+  }
+  return 48;  // KERN_NOT_WAITING
+}
+
+uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_t> signal_name,
+                        uint64_t thread_key) {
   auto now = [] {
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -2857,8 +2883,13 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_
         }
         port_gen = p->gen;
         broadcast = p->seqno;
-      } else if (p->gen != port_gen) {
-        return 37;  // KERN_TERMINATED
+      } else {
+        if (uint32_t tid = port_for_key(thread_key)) {
+          Port& t = g->ports[tid];
+          if (!t.waiting_on) return 0;
+          t.waiting_on = 0;
+        }
+        if (p->gen != port_gen) return 37;
       }
       if (p->seqno != broadcast) return 0;
       if (p->kobj_data) {
@@ -2868,6 +2899,8 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_
       if (!p->used || !p->alive) return 37;  // KERN_TERMINATED: destroyed, and no signal for this one
       if (interrupted) return 14;  // KERN_ABORTED: the wake before it was for another waiter
       if (timeout_ns >= 0 && (left = deadline - now()) <= 0) return 49;
+      if (uint32_t tid = port_for_key(thread_key))
+        g->ports[tid].waiting_on = port_key(static_cast<uint32_t>(p - g->ports));
       seq = p->seq.load(std::memory_order_relaxed);
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
@@ -2877,7 +2910,7 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_
     // KERN_ABORTED (EINTR) rather than sleeping out the timeout. Only where the semaphore had
     // been signaled or destroyed by then is there an answer to look for first; what comes
     // after the interruption is for the other waiters.
-    if (interrupted && p->seq.load(std::memory_order_acquire) == seq) return 14;  // KERN_ABORTED
+    if (!thread_key && interrupted && p->seq.load(std::memory_order_acquire) == seq) return 14;
   }
 }
 

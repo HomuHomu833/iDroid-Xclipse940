@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "sandbox.h"
+#include "seatbelt.h"
 
 #include <fcntl.h>
 #include <sys/random.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <mutex>
@@ -34,6 +37,14 @@ SharedKey* g_shared = nullptr;
 // Protected by g_ext_mu (locked across fork_guest() via before_fork/after_fork).
 std::mutex g_ext_mu;
 ExtensionTable g_exts;
+std::string g_pending;
+std::optional<seatbelt::Profile> g_profile;
+std::atomic<bool> g_active{false};
+
+bool denied(const seatbelt::Request& request) {
+  if (!g_active.load()) return false;
+  return !g_profile->permits(request);
+}
 bool g_bypass_entitlement = false;
 bool g_container_manager_entitlement = false;
 char g_exe_path[path::kMax] = {};
@@ -89,7 +100,8 @@ bool current_self_container(char* out, size_t cap) {
   return proc::self_container(out, cap);
 }
 
-bool evaluate_guest_path_denied(const char* guest_path, bool need_write) {
+bool evaluate_guest_path_denied(const char* guest_path, bool need_write, const char* operation = nullptr) {
+  if (operation && denied({operation, seatbelt::Subject::Path, guest_path})) return true;
   if (!g_shared || !g_shared->ready) return false;
   const uint32_t euid = proc::cred().euid;
   if (euid == 0 || g_bypass_entitlement) return false;
@@ -121,10 +133,66 @@ void after_fork(bool is_child) {
   else g_ext_mu.unlock();
 }
 
-void on_exec(const char* canonical_exe_path) {
+// fork inherits the immutable evaluator. Exec only replaces the pending source.
+// Never let another sandbox-exec replace an already active restriction.
+int apply_profile() {
+  std::lock_guard<std::mutex> lock(g_ext_mu);
+  if (g_active.load()) return d::EPERM_;
+  auto profile = seatbelt::Profile::parse(g_pending);
+  if (!profile) return d::ENOTSUP_;
+  g_profile = std::move(profile);
+  proc::publish_profile(g_pending);
+  g_pending.clear();
+  g_active.store(true);
+  return 0;
+}
+
+bool fd_denied(int fd, const char* operation) {
+  if (!g_active.load()) return false;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) return false;
+  char proc[64], host[path::kMax], guest[path::kMax];
+  path::format_proc_self_fd(proc, sizeof proc, fd);
+  ssize_t n = readlink(proc, host, sizeof host);
+  if (n <= 0 || n >= static_cast<ssize_t>(sizeof host)) return true;
+  host[n] = 0;
+  return !path::strip_root(host, guest) || denied({operation, seatbelt::Subject::Path, guest});
+}
+
+bool network_denied(const char* operation, const char* local) {
+  if (local) return denied({operation, seatbelt::Subject::UnixSocket, local});
+  return denied({operation});
+}
+
+int check_profile(int32_t pid, const char* operation, const char* subject, bool* result) {
+  using seatbelt::Subject;
+  const Subject kind = !strcmp(operation, "mach-lookup") ? Subject::GlobalService :
+                       !strncmp(operation, "file-", 5) || !strcmp(operation, "process-exec") ?
+                       Subject::Path : Subject::None;
+  const seatbelt::Request request{operation, kind, subject};
+  *result = false;
+  if (pid == 0 || pid == proc::self_pid()) {
+    *result = denied(request);
+  } else {
+    // launchd checks the client's policy. Parse outside the process table lock.
+    std::string source;
+    if (!proc::profile_of_pid(pid, source)) return d::ESRCH_;
+    if (source.empty()) return 0;
+    auto profile = seatbelt::Profile::parse(source);
+    *result = !profile || !profile->permits(request);
+  }
+  return 0;
+}
+
+void on_exec(const char* canonical_exe_path, int argc, char* const* argv) {
   {
     std::lock_guard<std::mutex> lock(g_ext_mu);
     g_exts.clear();
+    g_pending.clear();
+    // The CLI passes opaque compiled data at apply time. Snapshot its source at exec.
+    if (canonical_exe_path && !strcmp(canonical_exe_path, "/usr/bin/sandbox-exec") &&
+        argc >= 4 && !strcmp(argv[1], "-p") && strlen(argv[2]) <= 65536)
+      g_pending = argv[2];
   }
   g_bypass_entitlement = false;
   g_container_manager_entitlement = false;
@@ -153,16 +221,18 @@ void on_exec(const char* canonical_exe_path) {
   proc::set_sandbox_bypass(g_bypass_entitlement);
 }
 
-bool host_path_denied(const char* host_path, bool need_write) {
+bool host_path_denied(const char* host_path, bool need_write, const char* operation) {
   if (!g_shared || !g_shared->ready) return false;
   const char* guest = guest_path_from_host(host_path);
-  if (!guest) return false;
-  return evaluate_guest_path_denied(guest, need_write);
+  if (!guest && host_path && !strncmp(host_path, "/dev/", 5)) guest = host_path;
+  if (!guest) return g_active.load();
+  if (!operation) operation = need_write ? "file-write-data" : "file-read-data";
+  return evaluate_guest_path_denied(guest, need_write, operation);
 }
 
 bool guest_path_denied(const char* guest_path, bool need_write) {
   if (!g_shared || !g_shared->ready || !guest_path || guest_path[0] != '/') return false;
-  return evaluate_guest_path_denied(guest_path, need_write);
+  return evaluate_guest_path_denied(guest_path, need_write, need_write ? "file-write-data" : "file-read-data");
 }
 
 CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write) {

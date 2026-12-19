@@ -75,6 +75,11 @@ int main() {
                                    proc::kCoalitionPolicySuppressDarwinBg) == 0,
         "the coalition's policy is set to SUPPRESS_DARWIN_BG");
 
+  uint32_t policy = 0;
+  check(proc::coalition_policy_get(jetsam, proc::kCoalitionPolicySuppress, &policy) == 0 &&
+            policy == proc::kCoalitionPolicySuppressDarwinBg, "read back the suppression policy");
+  check(proc::coalition_policy_get(resource, proc::kCoalitionPolicySuppress, &policy) == ENOTSUP,
+        "a resource coalition has no suppression policy");
   uint64_t after[2] = {0, 0};
   check(proc::coalition_of_pid(proc::self_pid(), after) && after[0] == resource && after[1] == jetsam,
         "an allowed call leaves the caller's coalitions as they were");

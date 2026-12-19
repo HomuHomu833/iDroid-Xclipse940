@@ -17,6 +17,7 @@
 #include "cpu_topo.h"
 #include "log.h"
 #include "signals.h"
+#include "shm.h"
 #include "quiescent.h"
 #include "vm.h"
 
@@ -66,6 +67,20 @@ static_assert(sizeof(Shared) <= kSharedSize);
 // Where it is mapped, for good: a new program's page comes in the old one's place, as a thread of
 // the old program may be in the middle of a step.
 Shared* g_shared = nullptr;
+
+// Each exec replaces its commpage, while the calendar belongs to all processes.
+struct Calendar {
+  std::atomic<int64_t> adjustment;
+  std::atomic<uint64_t> zone;
+  int64_t initial_boot;
+};
+Calendar* calendar = nullptr;
+
+int64_t host_us() {
+  timespec now;
+  clock_gettime(CLOCK_REALTIME, &now);
+  return now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
 
 // Host HWCAPs -> Darwin cpu_capabilities64.
 uint64_t capabilities(int ncpu) {
@@ -131,6 +146,17 @@ void quiescent_tick() {
     quiescent::publish(counter, g_shared->pace, step, cntvct);
 }
 
+int64_t calendar_us() { return host_us() + calendar->adjustment.load(); }
+int64_t boot_us() { return calendar->initial_boot + calendar->adjustment.load(); }
+uint64_t timezone_value() { return calendar->zone.load(); }
+
+void set_calendar(const int64_t* wall_us, const uint64_t* zone) {
+  if (zone) calendar->zone.store(*zone);
+  if (!wall_us) return;
+  calendar->adjustment.store(*wall_us - host_us());
+  __atomic_store_n(reinterpret_cast<int64_t*>(g_shared->page + 0x0A0), boot_us(), __ATOMIC_RELEASE);
+}
+
 void install() {
   const int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-commpage", 1 /*MFD_CLOEXEC*/));
   void* shared = fd >= 0 && ftruncate(fd, kSharedSize) == 0
@@ -181,10 +207,11 @@ void install() {
   put<uint8_t>(rw, 0x090, direct ? 1 : 0);  // USER_TIMEBASE_SPEC or USER_TIMEBASE_NONE
   put<uint8_t>(rw, 0x091, 0);                          // no continuous hw clock
   put<uint64_t>(rw, 0x098, 0);                         // continuous == absolute (no sleep)
-  struct timespec now;
-  clock_gettime(CLOCK_REALTIME, &now);
-  const uint64_t wall_us = static_cast<uint64_t>(now.tv_sec) * 1000000 + now.tv_nsec / 1000;
-  put<uint64_t>(rw, 0x0A0, wall_us - absolute_time() / (kFrequency / 1000000));
+  if (!calendar) {
+    calendar = shm::make<Calendar>();
+    calendar->initial_boot = host_us() - static_cast<int64_t>(absolute_time() / (kFrequency / 1000000));
+  }
+  put<int64_t>(rw, 0x0A0, boot_us());
   put<uint8_t>(rw, 0x0C8, 0);                          // no approximate time
   mprotect(ro, vm::kPage, PROT_READ);
   update_fast_time(!(log_on(Log::kTrap) || log_on(Log::kEnter) || log_on(Log::kCaller)) &&

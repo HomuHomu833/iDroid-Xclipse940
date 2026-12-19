@@ -6,6 +6,11 @@
 namespace idroid::commpage {
 // Maps and fills both commpages. Call after vm::reserve_all().
 void install();
+// Wall-clock changes belong to this guest boot. Deadlines stay on absolute_time().
+int64_t calendar_us();
+int64_t boot_us();
+uint64_t timezone_value();
+void set_calendar(const int64_t* wall_us, const uint64_t* zone);
 // mach_timebase_info: ticks * numer / denom = nanoseconds.
 inline constexpr uint64_t kTimebaseNumer = 125, kTimebaseDenom = 3;
 inline constexpr uint64_t kFrequency = 24000000;

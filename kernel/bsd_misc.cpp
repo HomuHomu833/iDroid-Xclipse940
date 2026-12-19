@@ -633,7 +633,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(exists_any ? d::ENOTSUP_ : d::ESRCH_);
         return true;
       }
-      if (flavor != 1) {  // COALITION_INFO_RESOURCE_USAGE
+      if (flavor != 1 && flavor != 5) {
         *out = Sys::fail(d::EINVAL_);
         return true;
       }
@@ -642,6 +642,13 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int count = proc::coalition_pids(cid, euid != 0, euid, pids, proc::kMaxProcs, &exists_any);
       if (count <= 0) {
         *out = Sys::fail(exists_any ? d::EPERM_ : d::ESRCH_);
+        return true;
+      }
+      if (flavor == 5) {  // COALITION_INFO_PID_LIST, XNU mach/coalition.h
+        const uint64_t bytes = std::min<uint64_t>(count, bufsize / sizeof(int32_t)) * sizeof(int32_t);
+        if ((bytes && !copy_out(a[2], pids, bytes)) || !copy_out(a[3], &bytes, sizeof bytes))
+          *out = Sys::fail(d::EFAULT_);
+        else *out = Sys::ok();
         return true;
       }
       // struct coalition_resource_usage (osfmk/mach/coalition.h): 45 uint64_t fields (360 bytes).
@@ -684,7 +691,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(0);
       return true;
     }
-    case B_coalition_policy_set: {
+    case B_coalition_policy_get: case B_coalition_policy_set: {
       // (cid, flavor, value): a coalition's Darwin-background policy. XNU asks the calling
       // task's com.apple.private.coalition-policy before it looks the coalition up.
       char value[16];
@@ -692,9 +699,10 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
-      int e = proc::coalition_policy_set(static_cast<uint64_t>(a[0]), static_cast<uint32_t>(a[1]),
-                                         static_cast<uint32_t>(a[2]));
-      *out = e ? Sys::fail(d::err(e)) : Sys::ok(0);
+      uint32_t policy = 0;
+      int e = n == B_coalition_policy_get ? proc::coalition_policy_get(a[0], a[1], &policy)
+                                          : proc::coalition_policy_set(a[0], a[1], a[2]);
+      *out = e ? Sys::fail(d::err(e)) : Sys::ok(policy);
       return true;
     }
     case B_persona:

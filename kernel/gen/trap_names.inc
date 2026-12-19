@@ -628,7 +628,7 @@ inline constexpr TrapName kMach[101] = {
   {"swtch", 0},
   {"thread_switch", 3},
   {"clock_sleep_trap", 5},
-  {"mach_vm_reclaim_update_kernel_accounting_trap", 2},
+  {"mach_vm_reclaim_update_kernel_accounting_trap", 3},
   {nullptr, 0},
   {nullptr, 0},
   {nullptr, 0},

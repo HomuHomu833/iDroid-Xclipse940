@@ -73,7 +73,6 @@ Value i32(int64_t v) { return {T::kI32, nullptr, v}; }
 Value i64(int64_t v) { return {T::kI64, nullptr, v}; }
 
 struct timeval32x { int64_t sec; int32_t usec; int32_t pad; };
-timeval32x g_boottime;
 const timeval32x kZeroTimeval{};
 
 char g_boot_session_uuid[37];
@@ -97,7 +96,12 @@ const Entry kEntries[] = {
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
     {"kern.hostname", {1, 10}, [] { return str(loader::is_macos() ? "Mac" : identity::get().hostname); }},
     {"kern.hostid", {1, 11}, [] { return i32(0); }},
-    {"kern.boottime", {1, 21}, [] { return Value{T::kOpaque, nullptr, 0, &g_boottime, 16}; }},
+    {"kern.boottime", {1, 21}, [] {
+       static thread_local timeval32x boot;
+       const int64_t us = commpage::boot_us();
+       boot = {us / 1000000, static_cast<int32_t>(us % 1000000), 0};
+       return Value{T::kOpaque, nullptr, 0, &boot, sizeof boot};
+     }},
     {"kern.waketime", {0}, [] { return Value{T::kOpaque, nullptr, 0, &kZeroTimeval, 16}; }},
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},
     {"kern.maxprocperuid", {1, 30}, [] { return i32(1000); }},
@@ -674,7 +678,6 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
 
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 Sys sysctl(Ctx& c, const uint64_t* a) {
-  if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const int* name = reinterpret_cast<const int*>(a[0]);
   unsigned n = static_cast<unsigned>(a[1]);
   if (n >= 2 && name[0] == 0 && name[1] == 3) {
@@ -780,7 +783,6 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
 
 // sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 Sys sysctlbyname(Ctx& c, const uint64_t* a) {
-  if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
     return net_mib(kIfCountOid, 5, a[2], a[3]);

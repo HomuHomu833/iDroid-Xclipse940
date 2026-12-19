@@ -1190,18 +1190,79 @@ void size_disk() {
   }
 }
 
-void configure_mac_volume_group() {
+void configure_mac_storage() {
   if (!identity::mac()) return;
+  int whole_disk = -1;
+  uint64_t last_id = 0;
   for (auto& n : g_nodes) {
-    if (n.cls != "AppleAPFSVolume" || n.props.get("VolGroupUUID")) continue;
+    last_id = std::max(last_id, n.id);
     const Value* bsd = n.props.get("BSD Name");
-    if (!bsd || (bsd->s != "disk0s1s1" && bsd->s != "disk0s1s2")) continue;
+    if (!bsd || !conforms(n, "IOMedia") ||
+        (bsd->s != "disk0" && !bsd->s.starts_with("disk0s"))) continue;
+    const bool system_or_data = bsd->s == "disk0s1s1" || bsd->s == "disk0s1s2";
+    if (bsd->s == "disk0") whole_disk = static_cast<int>(&n - g_nodes.data());
+    // xART is internal storage and has no guest filesystem mount. Apply the
+    // automount hint only to this leaf so System and Data never inherit it.
+    if (bsd->s == "disk0s2s2" && !n.props.get("autodiskmount")) {
+      Value automount;
+      automount.t = Value::kBool;
+      automount.b = false;
+      set_prop(n.props, "autodiskmount", std::move(automount));
+    }
+    // Older fwprep registries prefixed the eight-digit UUID field with "DAC0".
+    if (const Value* uuid = n.props.get("UUID");
+        uuid && uuid->s.size() == 40 && uuid->s.starts_with("DAC0")) {
+      Value fixed = *uuid;
+      fixed.s.erase(0, 4);
+      set_prop(n.props, "UUID", std::move(fixed));
+    }
+    // DiskArbitration needs the unit and inherited media icon to register a disk.
+    if (!n.props.get("BSD Unit")) set_prop(n.props, "BSD Unit", make_num(0, 32));
+    if (n.cls == "IOMedia") {
+      Value fixed_media;
+      fixed_media.t = Value::kBool;
+      for (const char* key : {"Ejectable", "Removable", "Writable"})
+        if (!n.props.get(key)) set_prop(n.props, key, fixed_media);
+      if (!n.props.get("Leaf")) {
+        fixed_media.b = n.children.empty();
+        set_prop(n.props, "Leaf", fixed_media);
+      }
+    }
+    if (!n.props.get("IOMediaIcon")) {
+      Value icon, bundle, resource;
+      icon.t = Value::kDict;
+      bundle.t = resource.t = Value::kString;
+      bundle.s = "com.apple.iokit.IOStorageFamily";
+      resource.s = "Internal.icns";
+      set_prop(icon, "CFBundleIdentifier", std::move(bundle));
+      set_prop(icon, "IOBundleResourceFile", std::move(resource));
+      set_prop(n.props, "IOMediaIcon", std::move(icon));
+    }
+    if (n.cls != "AppleAPFSVolume" || !system_or_data || n.props.get("VolGroupUUID")) continue;
     // PackageKit uses this shared identity to select a package's volume group destination.
     Value group;
     group.t = Value::kString;
     group.s = "DAC00000-0000-4000-8000-0000000000D0";
     set_prop(n.props, "VolGroupUUID", std::move(group));
   }
+  // Disk Arbitration walks from each IOMedia up to its block device.
+  if (whole_disk < 0) return;
+  const int parent = g_nodes[whole_disk].parent;
+  if (parent < 0 || conforms(g_nodes[parent], "IOBlockStorageDevice")) return;
+  Node device;
+  device.name = device.cls = "IOBlockStorageDevice";
+  device.chain = {"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"};
+  device.id = last_id + 1;
+  device.planes = 1;
+  device.props.t = Value::kDict;
+  device.parent = parent;
+  device.children.push_back(whole_disk);
+  const int index = static_cast<int>(g_nodes.size());
+  for (int& child : g_nodes[parent].children) {
+    if (child == whole_disk) child = index;
+  }
+  g_nodes[whole_disk].parent = index;
+  g_nodes.push_back(std::move(device));
 }
 
 // The service graph is built independently in each guest process. Reserve identical
@@ -1429,7 +1490,7 @@ void load() {
   sync_display_timing();
   configure_platform();
   size_disk();
-  configure_mac_volume_group();
+  configure_mac_storage();
   add_virtual_services();
   // The iOS passcode model has no macOS prelogin context for SecurityAgent.
   if (!identity::mac()) add_credential_manager();
@@ -4928,7 +4989,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2833 || rq.id == 2806) {
         uint32_t options = rd.u32();
         int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
-        if (start >= 0) {
+        if (start >= 0 && (options & 2)) {  // kIORegistryIterateParents
+          for (int p = g_nodes[start].parent; p >= 0 && (g_nodes[p].planes & bit);
+               p = g_nodes[p].parent) {
+            items.push_back(p);
+            if (!(options & 1)) break;  // kIORegistryIterateRecursively
+          }
+        } else if (start >= 0) {
           std::vector<int> stack = children_in(start, bit);
           while (!stack.empty()) {
             int c = stack.front();

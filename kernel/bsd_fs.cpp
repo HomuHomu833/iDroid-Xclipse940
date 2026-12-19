@@ -256,6 +256,40 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   strncpy(reinterpret_cast<char*>(out + 1112), m.from, 1023);
 }
 
+// LP64 struct user64_statfs (XNU bsd/sys/mount_internal.h). statfs omits the
+// reserved tail, while getfsstat advances by the full record for each mount.
+struct OldStatfs {
+  uint64_t reserved;
+  int64_t bsize, iosize;
+  uint64_t counts[5];
+  int32_t fsid[2];
+  uint32_t owner;
+  int16_t subtype, type;
+  uint64_t flags, spare[2];
+  char fs[15], on[90], from[90], pad;
+  int64_t tail[4];
+};
+static_assert(sizeof(OldStatfs) == 336);
+
+bool send_statfs(const Mount& m, const char* hp, uint64_t address, bool legacy, bool list) {
+  uint8_t data[2168];
+  fill_statfs(m, hp, data);
+  if (!legacy) return copy_out(address, data, sizeof data);
+  OldStatfs out{};
+  uint32_t sizes[2];
+  memcpy(sizes, data, sizeof sizes);
+  out.bsize = sizes[0];
+  out.iosize = sizes[1];
+  memcpy(out.counts, data + 8, sizeof out.counts);
+  memcpy(out.fsid, data + 48, sizeof out.fsid);
+  out.type = static_cast<int16_t>(out.fsid[1]);
+  out.flags = m.flags;
+  snprintf(out.fs, sizeof out.fs, "%s", m.type);
+  snprintf(out.on, sizeof out.on, "%s", m.on);
+  snprintf(out.from, sizeof out.from, "%s", m.from);
+  return copy_out(address, &out, list ? sizeof out : sizeof out - 1 - sizeof out.tail);
+}
+
 int fd_guest_path(int fd, char* out) {
   char proc[64], host_path[path::kMax];
   path::format_proc_self_fd(proc, sizeof proc, fd);
@@ -2318,8 +2352,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   char hp[path::kMax], hp2[path::kMax], gpath[path::kMax];
   int e;
   switch (n) {
-    case B_statfs64: case B_fstatfs64: {
-      if (n == B_statfs64) {
+    case B_statfs: case B_fstatfs: case B_statfs64: case B_fstatfs64: {
+      if (n == B_statfs64 || n == B_statfs) {
         if ((e = path::resolve(gstr(a[0]), true, hp, gpath))) { *out = Sys::fail(e); return true; }
         if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
       } else {
@@ -2329,18 +2363,21 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       Mount m = mount_of(gpath);
       if (strcmp(m.on, "/") == 0 && d::is_macos_sealed_guest_path(gpath))
         m.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
-      fill_statfs(m, hp, gp<uint8_t>(a[1]));
-      *out = Sys::ok();
+      *out = send_statfs(m, hp, a[1], n == B_statfs || n == B_fstatfs, false) ? Sys::ok() : Sys::fail(d::EFAULT_);
       return true;
     }
-    case B_getfsstat64: {
+    case B_getfsstat: case B_getfsstat64: {
       int n_mounts = 0;
       const Mount* ms = active_mounts(&n_mounts);
       if (!a[0]) { *out = Sys::ok(static_cast<uint64_t>(n_mounts)); return true; }
-      int max = static_cast<int>(a[1] / 2168), k = 0;
+      const size_t stride = n == B_getfsstat ? sizeof(OldStatfs) : 2168;
+      int max = static_cast<int>(a[1] / stride), k = 0;
       for (; k < n_mounts && k < max; ++k) {
         path::resolve(ms[k].on, true, hp);
-        fill_statfs(ms[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
+        if (!send_statfs(ms[k], hp, a[0] + k * stride, n == B_getfsstat, true)) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
       }
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
@@ -2352,7 +2389,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_mkdirat;
       if (n == B_mkdir_extended && (e = copy_in_filesec(a[4]))) { *out = Sys::fail(e); return true; }
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+      if (sandbox::host_path_denied(hp, true, "file-write-create")) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);  // checked and made with no attach placing a volume between
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       uint32_t want = static_cast<uint32_t>(a[isat ? 2 : n == B_mkdir_extended ? 3 : 1]) & 07777;
@@ -2375,7 +2412,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       if ((e = at(static_cast<int64_t>(a[byfd ? 1 : 2]), a[byfd ? 2 : 3], false, hp2))) { *out = Sys::fail(e); return true; }
-      if ((!byfd && sandbox::host_path_denied(hp, false)) || sandbox::host_path_denied(hp2, true)) {
+      if ((!byfd && sandbox::host_path_denied(hp, false)) || sandbox::host_path_denied(hp2, true, "file-write-create")) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
@@ -2391,7 +2428,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_rmdir:
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+      if (sandbox::host_path_denied(hp, true, "file-write-unlink")) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
@@ -2400,7 +2437,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+      if (sandbox::host_path_denied(hp, true, "file-write-unlink")) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
@@ -2423,7 +2460,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (fl & ~0x37u) { *out = Sys::fail(d::EINVAL_); return true; }
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp, nullptr, no_links)) ||
           (e = at(fd2, a[isat ? 3 : 1], false, hp2, nullptr, no_links))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, true) || sandbox::host_path_denied(hp2, true)) {
+      if (sandbox::host_path_denied(hp, true, "file-write-unlink") ||
+          sandbox::host_path_denied(hp2, true, "file-write-create")) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
@@ -2440,7 +2478,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       uint64_t target = a[0], lp = n == B_symlink ? a[1] : a[2];
       int64_t fd = n == B_symlink ? d::AT_FDCWD_ : static_cast<int64_t>(a[1]);
       if ((e = at(fd, lp, false, hp))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+      if (sandbox::host_path_denied(hp, true, "file-write-create")) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(symlink(gstr(target), hp));
@@ -2450,7 +2488,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_linkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp)) ||
           (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, true) || sandbox::host_path_denied(hp2, true)) {
+      if (sandbox::host_path_denied(hp, true) || sandbox::host_path_denied(hp2, true, "file-write-create")) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
@@ -2468,7 +2506,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (path, uid, gid, mode, xsecurity): -1 leaves an id or the mode alone; ACLs are
       // not kept.
       if ((e = at(d::AT_FDCWD_, a[0], true, hp))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+      if (sandbox::host_path_denied(hp, true, "file-write-mode")) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       int r = 0;
       if (static_cast<int32_t>(a[3]) != -1) r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[3]));
@@ -2479,12 +2517,20 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_fchmodat;
       if (isat && (static_cast<uint32_t>(a[3]) & ~d::AT_ATTR_FLAGS_)) { *out = Sys::fail(d::EINVAL_); return true; }
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+      if (sandbox::host_path_denied(hp, true, "file-write-mode")) { *out = Sys::fail(d::EPERM_); return true; }
+      if ((a[isat ? 2 : 1] & 06000) && sandbox::host_path_denied(hp, true, "file-write-setugid")) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
       int r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[isat ? 2 : 1]));
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
     case B_fchmod: {
+      if ((a[1] & 06000) && sandbox::fd_denied(a[0], "file-write-setugid")) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
       int r = d::set_guest_mode(nullptr, static_cast<int>(a[0]), static_cast<uint32_t>(a[1]));
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
@@ -2505,7 +2551,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (fd < 0) {
         e = n == B_fchownat ? at(static_cast<int64_t>(a[0]), a[1], follow, hp) : path::resolve(gstr(a[0]), follow, hp);
         if (e) { *out = Sys::fail(e); return true; }
-        if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+        if (sandbox::host_path_denied(hp, true, "file-write-owner")) { *out = Sys::fail(d::EPERM_); return true; }
       }
       int r = fd >= 0 ? fstat(fd, &st) : follow ? stat(hp, &st) : lstat(hp, &st);
       if (r != 0) { *out = Sys::fail(d::err(errno)); return true; }
@@ -2609,6 +2655,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
       return true;
+    case B_fdatasync: *out = host(fdatasync(static_cast<int>(a[0]))); return true;
     // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
     // installs from stalling on host block-device flushes during boot.
     // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
@@ -2790,13 +2837,25 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_umask: case B_umask_extended:
       *out = Sys::ok(umask(static_cast<mode_t>(a[0])));
       return true;
-    case B_mkfifo: case B_mkfifo_extended: {
+    case B_mknod: case B_mknodat:
+    case B_mkfifo: case B_mkfifoat: case B_mkfifo_extended: {
+      const bool relative = n == B_mkfifoat || n == B_mknodat;
+      const mode_t mode = static_cast<mode_t>(a[n == B_mkfifo_extended ? 3 : relative ? 2 : 1]);
+      if ((n == B_mknod || n == B_mknodat) && !S_ISFIFO(mode)) {
+        // A guest may never create Android host device nodes.
+        *out = Sys::fail(proc::cred().euid ? d::EPERM_ :
+                         S_ISCHR(mode) || S_ISBLK(mode) ? d::ENOTSUP_ : d::EINVAL_);
+        return true;
+      }
       if (n == B_mkfifo_extended && (e = copy_in_filesec(a[4]))) { *out = Sys::fail(e); return true; }
-      if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+      if ((e = at(relative ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[relative ? 1 : 0], false, hp))) {
+        *out = Sys::fail(e);
+        return true;
+      }
+      if (sandbox::host_path_denied(hp, true, "file-write-create")) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      *out = host(mkfifo(hp, static_cast<mode_t>(a[n == B_mkfifo_extended ? 3 : 1])));
+      *out = host(mkfifo(hp, mode & 07777));
       return true;
     }
     case B_pathconf: case B_fpathconf: {
@@ -3058,7 +3117,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (n == B_fgetxattr) r = fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
       else {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
-        if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
+        if (sandbox::host_path_denied(hp, false, "file-read-xattr")) { *out = Sys::fail(d::EPERM_); return true; }
         r = (a[5] & 1) ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
@@ -3078,7 +3137,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], flags);
       } else {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
-        if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+        if (sandbox::host_path_denied(hp, true, "file-write-xattr")) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
         r = (a[5] & 1) ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], flags)
                        : setxattr(hp, nm, gp<void>(a[2]), a[3], flags);
@@ -3098,7 +3157,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       } else {
         // (path, name, options): XATTR_NOFOLLOW 0x1 asks for the link itself.
         if ((e = path::resolve(gstr(a[0]), !(a[2] & 1), hp))) { *out = Sys::fail(e); return true; }
-        if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+        if (sandbox::host_path_denied(hp, true, "file-write-xattr")) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
         r = (a[2] & 1) ? lremovexattr(hp, nm) : removexattr(hp, nm);
       }
@@ -3118,7 +3177,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(e);
         return true;
       }
-      if (n == B_listxattr && sandbox::host_path_denied(hp, false)) {
+      if (n == B_listxattr && sandbox::host_path_denied(hp, false, "file-read-xattr")) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
@@ -3215,6 +3274,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_setlogin:
       *out = Sys::ok();
+      return true;
+    // XNU bsd/kern/kern_prot.c leaves both obsolete group APIs unsupported.
+    case B_setsgroups: case B_getsgroups: case B_setwgroups: case B_getwgroups:
+      *out = Sys::fail(d::ENOTSUP_);
       return true;
     case B_getgroups: {
       // (size, gidset): the group list, effective group first, at most NGROUPS entries.

@@ -7,10 +7,13 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <ctime>
 
 #include "commpage.h"
+#include "darwin.h"
+#include <cstdio>
 #include "mig.h"
 #include "iokit.h"
 #include "ipc.h"
@@ -275,6 +278,38 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       memcpy(reinterpret_cast<void*>(a[0]), tb, 8);
       return KERN_SUCCESS;
     }
+    case M_clock_sleep_trap: {
+      // XNU osfmk/kern/clock_oldops.c: a null port selects the system clock.
+      const uint32_t port = a[0], type = a[1];
+      if (port && ipc::kobject_of(port) != mig::Kobj::kClock) return KERN_INVALID_ARGUMENT;
+      uint32_t wake[2] = {static_cast<uint32_t>(a[2]), static_cast<uint32_t>(a[3])};
+      uint64_t result = KERN_SUCCESS;
+      if (type > 1 || wake[1] >= 1000000000) {
+        result = 18;  // KERN_INVALID_VALUE
+      } else {
+        timespec deadline{wake[0], wake[1]};
+        if (type == 1) {
+          timespec now;
+          clock_gettime(CLOCK_MONOTONIC, &now);
+          deadline.tv_nsec += now.tv_nsec;
+          deadline.tv_sec += now.tv_sec + deadline.tv_nsec / 1000000000;
+          deadline.tv_nsec %= 1000000000;
+        }
+        int error;
+        {
+          threads::BlockingGuard bg;
+          error = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, nullptr);
+        }
+        if (error && error != EINTR) return KERN_FAILURE;
+        if (error) result = 14;  // KERN_ABORTED keeps the requested deadline
+        else clock_gettime(CLOCK_MONOTONIC, &deadline);
+        wake[0] = static_cast<uint32_t>(deadline.tv_sec);
+        wake[1] = static_cast<uint32_t>(deadline.tv_nsec);
+      }
+      // The legacy trap ignores copyout failure, including a null wakeup pointer.
+      if (a[4]) copy_out(a[4], wake, sizeof wake);
+      return result;
+    }
     case M_mach_wait_until_trap: {
       const uint64_t now = commpage::absolute_time();
       if (a[0] > now) {
@@ -285,11 +320,12 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       }
       return KERN_SUCCESS;
     }
+    case M_semaphore_signal_thread_trap: return ipc::semaphore_signal_thread(a[0], a[1]);
     case M_semaphore_signal_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), false);
     case M_semaphore_signal_all_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), true);
-    case M_semaphore_wait_trap: return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1);
+    case M_semaphore_wait_trap: return ipc::semaphore_wait(a[0], -1, std::nullopt, c.th->thread_port_key);
     case M_semaphore_wait_signal_trap:
-      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1, static_cast<uint32_t>(a[1]));
+      return ipc::semaphore_wait(a[0], -1, a[1], c.th->thread_port_key);
     case M_semaphore_timedwait_trap:
     case M_semaphore_timedwait_signal_trap: {
       const bool signal = n == M_semaphore_timedwait_signal_trap;
@@ -297,8 +333,8 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       const uint32_t ns = static_cast<uint32_t>(a[signal ? 3 : 2]);
       if (ns >= 1000000000) return 18;  // KERN_INVALID_VALUE, before either port lookup
       const int64_t timeout = static_cast<int64_t>(sec) * 1000000000 + ns;
-      if (signal) return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), timeout, static_cast<uint32_t>(a[1]));
-      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), timeout);
+      return ipc::semaphore_wait(a[0], timeout, signal ? std::optional<uint32_t>(a[1]) : std::nullopt,
+                                 c.th->thread_port_key);
     }
     case M_swtch_pri: case M_swtch: case M_thread_switch:
       sched_yield();
@@ -327,6 +363,15 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       put<int32_t>(a[1], pid);
       return KERN_SUCCESS;
     }
+    case M_debug_control_port_for_pid: {
+      // No taskgated here. Only expose this task's own TASK_DEBUG_CONTROL_PORT.
+      uint32_t name = 0;
+      int kr = KERN_FAILURE;
+      if (static_cast<int32_t>(a[1]) == proc::self_pid() && ipc::task_target(a[0]) == ipc::current_task())
+        kr = ipc::special_port_get(ipc::current_task(), 10, &name);
+      copy_out(a[2], &name, sizeof name);
+      return kr;
+    }
     case M_task_for_pid: {
       // (target_tport, pid, mach_port_name_t* t): launchd watches its jobs through these
       int32_t pid = static_cast<int32_t>(a[1]);
@@ -347,6 +392,30 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       static std::atomic<uint64_t> next{1};
       put<uint64_t>(a[2], next.fetch_add(a[1] ? a[1] : 1));
       return KERN_SUCCESS;
+    }
+    case M_mach_voucher_extract_attr_recipe_trap: {
+      // mach_voucher_types.h and bank_types.h. Only the local bank context is modeled.
+      uint32_t size;
+      if (!copy_in(&size, a[3], sizeof size)) return 1;
+      if (size > 5120) return static_cast<uint32_t>(-307);  // MIG_ARRAY_TOO_LARGE
+      if (ipc::kobject_of(a[0]) != mig::Kobj::kVoucher) return 0x10000003;
+      uint8_t buffer[5120];
+      if (size && !copy_in(buffer, a[2], size)) return 1;
+      if (static_cast<uint32_t>(a[1]) != 3) {
+        size = 0;
+      } else {
+        uint32_t header[] = {3, 0, 0, 0};
+        if (size < sizeof header || (size > sizeof header && size < sizeof header + 500)) return 3;
+        if (size > sizeof header) {
+          header[1] = 601;
+          header[3] = snprintf(reinterpret_cast<char*>(buffer + sizeof header), 500,
+                               " Bank Context for a pid %d\n", proc::self_pid()) + 1;
+        }
+        memcpy(buffer, header, sizeof header);
+        size = sizeof header + header[3];
+        if (!copy_out(a[2], buffer, size)) return 1;
+      }
+      return copy_out(a[3], &size, sizeof size) ? KERN_SUCCESS : 1;
     }
     case M_host_create_mach_voucher_trap: {
       // host_create_mach_voucher(host, recipes, size, voucher*). Of a voucher's attributes
@@ -398,6 +467,12 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     case M_task_dyld_process_info_notify_get_trap:
       if (a[1]) put<uint32_t>(a[1], 0);
       return KERN_SUCCESS;
+    // XNU bsd/vm/dp_backing_file.c returns BSD ENOTSUP even through the Mach trap.
+    case M_macx_swapon: case M_macx_swapoff:
+    case M_macx_backing_store_suspend: case M_macx_backing_store_recovery:
+      return darwin::ENOTSUP_;
+    case M_pfz_exit: return KERN_SUCCESS;  // Entering the kernel ends the preemption-free zone.
+    case M__exclaves_ctl_trap: return KERN_NOT_SUPPORTED;  // XNU without CONFIG_EXCLAVES
     case M_macx_triggers: return KERN_SUCCESS;
     case M_iokit_user_client_trap: return iokit::user_client_trap(a);
     default:
